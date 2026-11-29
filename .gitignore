@@ -1,0 +1,26 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# raw inputs: untouched downloads stay local (keep folder layout + README)
+data/raw/**/*
+!data/raw/**/
+!data/raw/README.md
+!data/raw/**/.gitkeep
+
+# run artefacts
+outputs/cache/
+outputs/run.log
+
+# editors / OS
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,95 @@
+# dc-grid-adequacy
+
+**Impact of Data Center Expansion on Grid Adequacy (US, EU, China), 2021–2035**
+
+AIDAMS, *Research & Emerging Topics in Data Science*. Role: Climate Data Scientist.
+Deliverable: an automated, reproducible and modular pipeline.
+
+> Status: scaffold. `model.py` and the tidy-table checks are implemented and tested. The other stages are documented stubs.
+
+## Research question
+
+How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2023 and 2035 in the US, the EU and China, and how sensitive is that answer to the load factor and DC growth assumptions?
+
+### Metrics
+| Metric | Formula |
+|---|---|
+| Peak demand | P(y) [GW] = Sales(y) [TWh] / (8.76 × LF), LF baseline 0.60 |
+| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100 |
+| DC load share | DC_TWh(y) / Sales(y) × 100 |
+| Margin erosion | DC ΔTWh 2023→2035 converted to GW at LF ≈ 1.0 (flat load), compared with capacity additions ΔGW and with the 2023 buffer C − P |
+
+## Setup
+
+```bash
+python -m venv .venv            # Python 3.11+
+# Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env            # then set EIA_API_KEY
+```
+
+Manual step: download the IEA *Energy and AI* CSV into `data/raw/iea/` (see [`data/raw/README.md`](data/raw/README.md)).
+
+## Run
+
+```bash
+python main.py --stage all                 # full pipeline
+python main.py --stage ingest --refresh    # re-fetch the EIA API, ignoring the cache
+python main.py --stage all --offline       # cached raw data only, no network
+python main.py --stage model --input tests/fixtures/dummy_tidy.csv   # smoke test on dummy data
+pytest
+```
+
+Stages: `ingest`, `process`, `model`, `uncertainty`, `validate`, `plot`, `all`.
+Every parameter (LF, years, scenarios, MC draws, seed, paths) lives in [`config.yaml`](config.yaml).
+
+## Pipeline
+
+```mermaid
+flowchart LR
+    EIA[(EIA AEO API v2<br/>Tables 5, 8, 9)] -->|cached JSON| ING[ingest]
+    IEA[(IEA Energy and AI CSV<br/>manual download)] --> ING
+    ING --> PROC[process<br/>units → TWh/GW<br/>tidy long table]
+    PROC --> TIDY[(data/processed/tidy.parquet)]
+    TIDY --> MOD[model<br/>P, IRM, DC share, erosion]
+    TIDY --> UNC[uncertainty<br/>LF sweep, Monte Carlo,<br/>CAGR vs official, scenario bands]
+    TIDY --> VAL[validate<br/>AEO vintage backtest,<br/>interval coverage]
+    MOD --> PLOT[plot]
+    UNC --> PLOT
+    VAL --> PLOT
+    PLOT --> OUT[(outputs/figures<br/>outputs/tables)]
+```
+
+Tidy schema: `region, year, scenario, source, variable, value, unit`.
+
+## Repository layout
+
+```
+main.py              single entry point
+config.yaml          all parameters
+src/                 data_ingestion, data_processing, model, uncertainty, validation, visualization, utils
+data/raw/{eia,iea}/  untouched inputs (gitignored)
+data/processed/      tidy table
+data/DATA_SOURCES.md provenance of every raw file
+outputs/             figures/, tables/, run.log, run_metadata.json
+prompts/             versioned LLM prompts and outputs (if an LLM step is added)
+notebooks/           EDA only
+tests/               unit tests and dummy fixtures
+```
+
+## Outputs
+
+- `outputs/tables/model_metrics.csv`: P, IRM and DC share per region, scenario and year
+- `outputs/tables/margin_erosion.csv`: erosion of capacity additions and of the base-year buffer
+- `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
+- `outputs/run.log`: run log
+- `outputs/run_metadata.json`: config snapshot, git hash, timestamp, data retrieval dates
+
+## Limitations (to be expanded)
+
+- A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
+- IRM counts nameplate capacity. It ignores capacity accreditation (ELCC) of variable renewables, transmission limits and imports.
+- EU and China are treated as single copper-plate regions.
+- IEA data covers only 2023, 2024, 2030 and 2035, so the years in between are interpolated.
+- DC consumption in EIA Table 5 is a proxy and needs to be checked against how the AEO defines it.
+- Scenario values are projections, not forecasts. The backtest measures past AEO bias, which may not carry over to DC demand.

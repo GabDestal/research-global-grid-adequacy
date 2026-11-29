@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# dc-grid-adequacy — single source of truth for every pipeline parameter.
+# Nothing in src/ should hard-code a value that lives here.
+# ---------------------------------------------------------------------------
+
+project:
+  name: dc-grid-adequacy
+  question: >
+    Impact of data center expansion on grid adequacy (US, EU, China), 2021-2035.
+
+seed: 42
+
+regions: [US, EU, CN]
+
+years:
+  start: 2021
+  end: 2035
+  base_year: 2023      # start of the margin-erosion window
+  horizon_year: 2035   # end of the margin-erosion window
+  iea_years: [2023, 2024, 2030, 2035]
+
+load_factor:
+  baseline: 0.60       # system LF used for P(y) = Sales / (8.76 * LF)
+  range: [0.55, 0.65]  # sensitivity band
+  sensitivity_steps: 11
+  data_center: 1.0     # DC load is flat -> LF ~ 1.0 when converting DC TWh to GW
+
+scenarios:
+  iea: [Base, Lift-Off, High Efficiency, Headwinds]
+  eia: [Reference]     # TODO: map to the exact AEO scenario id once the API facets are confirmed
+  default: Base
+
+# Canonical variable names used in the tidy table (column `variable`)
+variables:
+  sales: sales                    # TWh
+  capacity: capacity              # GW
+  dc_consumption: dc_consumption  # TWh
+
+units:
+  energy: TWh
+  power: GW
+
+monte_carlo:
+  n_draws: 10000
+  load_factor:
+    distribution: uniform
+    low: 0.55
+    high: 0.65
+  dc_growth:
+    distribution: lognormal
+    sigma: 0.20        # relative spread on DC demand growth multiplier
+  interval_levels: [0.50, 0.90]
+
+dc_projection_models: [cagr_trend, official_scenario]
+
+eia:
+  api_base_url: https://api.eia.gov/v2/aeo
+  api_key_env: EIA_API_KEY
+  current_release: 2025
+  backtest_vintages: [2018, 2019, 2020, 2021, 2022]
+  tables:
+    capacity: 9
+    sales: 8
+    commercial_dc: 5
+  request_timeout_s: 60
+
+iea:
+  dataset: Energy and AI
+  file_glob: "*.csv"
+
+paths:
+  raw_eia: data/raw/eia
+  raw_iea: data/raw/iea
+  processed: data/processed
+  tidy_table: data/processed/tidy.parquet
+  figures: outputs/figures
+  tables: outputs/tables
+  cache: outputs/cache
+  log_file: outputs/run.log
+  run_metadata: outputs/run_metadata.json
