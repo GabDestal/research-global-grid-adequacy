@@ -15,8 +15,10 @@ from src.utils import get_logger, resolve_path
 log = get_logger("processing")
 
 TIDY_COLUMNS = ["region", "year", "scenario", "source", "variable", "value", "unit"]
-# Optional trailing column: True for IEA '2035*' (exploratory) values.
-OPTIONAL_COLUMNS = ["exploratory"]
+# Optional trailing flag columns, in this order:
+#   exploratory  True for IEA '2035*' values and values derived from them
+#   interpolated True for years filled by linear interpolation (WEO 2030)
+OPTIONAL_COLUMNS = ["exploratory", "interpolated"]
 
 # Multiplicative factors to the canonical unit
 UNIT_FACTORS: dict[str, tuple[str, float]] = {
@@ -52,7 +54,8 @@ def validate_tidy(df: pd.DataFrame, cfg: dict[str, Any] | None = None) -> pd.Dat
     errors: list[str] = []
 
     cols = list(df.columns)
-    if cols != TIDY_COLUMNS and cols != TIDY_COLUMNS + OPTIONAL_COLUMNS:
+    allowed = [TIDY_COLUMNS + OPTIONAL_COLUMNS[:i] for i in range(len(OPTIONAL_COLUMNS) + 1)]
+    if cols not in allowed:
         raise ValueError(f"Columns must be {TIDY_COLUMNS} (+ optional {OPTIONAL_COLUMNS}), got {cols}")
 
     if df[TIDY_COLUMNS].isna().any().any():
@@ -68,6 +71,7 @@ def validate_tidy(df: pd.DataFrame, cfg: dict[str, Any] | None = None) -> pd.Dat
         v = cfg["variables"]
         expected_unit = {
             v["sales"]: cfg["units"]["energy"],
+            v["generation"]: cfg["units"]["energy"],
             v["dc_consumption"]: cfg["units"]["energy"],
             v["capacity"]: cfg["units"]["power"],
             v["dc_capacity"]: cfg["units"]["power"],
@@ -92,10 +96,10 @@ def load_tidy(path) -> pd.DataFrame:
     df = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
     df["year"] = df["year"].astype("int64")
     df["value"] = df["value"].astype(float)
-    if "exploratory" in df:
-        df["exploratory"] = df["exploratory"].astype(bool)
-        return df[TIDY_COLUMNS + OPTIONAL_COLUMNS]
-    return df[TIDY_COLUMNS]
+    present = [c for c in OPTIONAL_COLUMNS if c in df]
+    for c in present:
+        df[c] = df[c].astype(bool)
+    return df[TIDY_COLUMNS + present]
 
 
 def _to_canonical(df: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
@@ -121,12 +125,60 @@ def process_iea(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     return _to_canonical(raw, cfg)
 
 
+def process_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Loader output (`load_iea_weo`) -> tidy rows: total_generation_twh -> generation,
+    total_capacity_gw -> capacity; capacity_weo_<tech>_gw pass through."""
+    return _to_canonical(raw, cfg)
+
+
+def scale_regional_dc(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Derive regional DC values for the target year (2035) from the anchor year (2030):
+
+        regional(target) = regional(anchor) * World(target) / World(anchor)
+
+    per IEA scenario and variable, for every (region, scenario) that has an
+    anchor value but no target value and whose World ratio is available.
+    New rows get source=cfg['dc_2035_scaling']['source'] and exploratory=True.
+    Returns only the new rows.
+    """
+    sc = cfg["dc_2035_scaling"]
+    ty, ay, world = sc["target_year"], sc["anchor_year"], sc["world_region"]
+    d = tidy[tidy["variable"].isin(sc["variables"])]
+    w = d[d["region"] == world].set_index(["scenario", "variable", "year"])["value"]
+    if w.index.duplicated().any():
+        raise ValueError(f"dc_2035_scaling: several {world} rows per (scenario, variable, year)")
+    reg = d[d["region"] != world]
+    have_target = set(map(tuple, reg.loc[reg["year"] == ty, ["region", "scenario", "variable"]].to_numpy()))
+    rows = []
+    for _, r in reg[reg["year"] == ay].iterrows():
+        if (r["region"], r["scenario"], r["variable"]) in have_target:
+            continue
+        try:
+            ratio = w[(r["scenario"], r["variable"], ty)] / w[(r["scenario"], r["variable"], ay)]
+        except KeyError:
+            log.warning("dc_2035_scaling: no %s %s ratio for scenario %r", world, r["variable"], r["scenario"])
+            continue
+        rows.append({**r.to_dict(), "year": ty, "value": r["value"] * ratio, "source": sc["source"],
+                     "exploratory": True, "interpolated": False})
+    out = pd.DataFrame(rows, columns=TIDY_COLUMNS + OPTIONAL_COLUMNS)
+    log.info("dc_2035_scaling: %d derived %d rows (exploratory)", len(out), ty)
+    return out
+
+
 def build_tidy_table(raw: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame:
-    """Concatenate EIA + IEA tidy frames, harmonise units, validate, write to paths.tidy_table."""
+    """Concatenate EIA + IEA (+ WEO) tidy frames, harmonise units, add derived regional
+    DC 2035 rows, validate, write to paths.tidy_table."""
     frames = [process_eia(raw["eia"], cfg), process_iea(raw["iea"], cfg)]
-    tidy = harmonise_units(pd.concat(frames, ignore_index=True))[TIDY_COLUMNS + OPTIONAL_COLUMNS]
+    if raw.get("weo") is not None:
+        frames.append(process_weo(raw["weo"], cfg))
+    tidy = harmonise_units(pd.concat(frames, ignore_index=True))
+    for c in OPTIONAL_COLUMNS:
+        tidy[c] = tidy[c].fillna(False).astype(bool) if c in tidy else False
+    tidy = tidy[TIDY_COLUMNS + OPTIONAL_COLUMNS]
+    tidy = pd.concat([tidy, scale_regional_dc(tidy, cfg)], ignore_index=True)
     tidy["year"] = tidy["year"].astype("int64")
-    tidy["exploratory"] = tidy["exploratory"].astype(bool)
+    for c in OPTIONAL_COLUMNS:
+        tidy[c] = tidy[c].astype(bool)
     validate_tidy(tidy, cfg)
     out = resolve_path(cfg["paths"]["tidy_table"])
     out.parent.mkdir(parents=True, exist_ok=True)
