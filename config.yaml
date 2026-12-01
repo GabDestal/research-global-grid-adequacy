@@ -25,6 +25,30 @@ load_factor:
   sensitivity_steps: 11
   data_center: 1.0     # DC load is flat -> LF ~ 1.0 when converting DC TWh to GW
 
+dc_load:
+  # true  -> DC peak contribution (GW) = IEA installed DC capacity (dc_capacity_total, GW).
+  # false -> convert DC consumption (TWh) to GW at load_factor.data_center (LF ~ 1).
+  # NB: IEA's own DC load factor is ~49 %, so the two options differ by ~2x.
+  use_dc_capacity_gw: true
+
+# Firm-capacity derating applied to AEO Table 9 net summer capacity by technology
+# (tech keys = values of eia.aeo_xlsx.tables["aeotab9.xlsx"].breakdown).
+# TODO: PLACEHOLDER VALUES, NOT SOURCED. Replace with NERC / ISO ELCC or
+#       capacity-accreditation values and cite them in DATA_SOURCES.md before
+#       any result is reported.
+capacity_derating:
+  factors:
+    coal: 0.85                # TODO placeholder
+    fossil_steam: 0.85        # TODO placeholder
+    combined_cycle: 0.90      # TODO placeholder
+    combustion_turbine: 0.90  # TODO placeholder
+    nuclear: 0.95             # TODO placeholder
+    pumped_storage: 0.80      # TODO placeholder
+    diurnal_storage: 0.50     # TODO placeholder (duration-dependent)
+    hydrogen: 0.90            # TODO placeholder
+    fuel_cells: 0.90          # TODO placeholder
+    renewables: 0.25          # TODO placeholder (wind/solar/hydro mix; split if possible)
+
 scenarios:
   iea: [Base, Lift-Off, High Efficiency, Headwinds]
   eia: [Reference]     # TODO: map to the exact AEO scenario id once the API facets are confirmed
@@ -39,6 +63,10 @@ variables:
 units:
   energy: TWh
   power: GW
+  # Applied at load time when a row's raw_unit differs from its tidy unit.
+  conversions:
+    "quad Btu -> TWh": 293.07     # 1e15 Btu / 3412.14 Btu/kWh / 1e9 kWh/TWh
+    "billion kWh -> TWh": 1.0
 
 monte_carlo:
   n_draws: 10000
@@ -64,9 +92,72 @@ eia:
     commercial_dc: 5
   request_timeout_s: 60
 
+  # AEO tables downloaded as .xlsx into data/raw/eia/ (one sheet per file).
+  # Rows are matched EXACTLY on the column-A key. Years sit in header_row from
+  # col C onward; the last column (avg annual change / CAGR) is dropped.
+  aeo_xlsx:
+    sheet: cb2026.d021826b
+    header_row: 10          # 1-based Excel row
+    region: US
+    tables:
+      aeotab9.xlsx:
+        rows:
+          "EGC000:ga_TotalElectric": {variable: total_capacity_gw, raw_unit: GW, unit: GW}
+          "EGC000:ba_Total": {variable: power_only_capacity_gw, raw_unit: GW, unit: GW}
+        # Electric power sector, Power Only block (excludes CHP, EGC000:ca_*).
+        # Emitted as capacity_<tech>_gw for the derating step.
+        breakdown:
+          "EGC000:ba_CoalSteam": coal
+          "EGC000:ba_OtherFossilSt": fossil_steam
+          "EGC000:ba_CombinedCycle": combined_cycle
+          "EGC000:ba_CombustionTur": combustion_turbine
+          "EGC000:ba_NuclearPower": nuclear
+          "EGC000:ba_PumpedStorage": pumped_storage
+          "EGC000:ba_DiurnalStorage": diurnal_storage
+          "EGC000:ba_HydrogenTurbine": hydrogen
+          "EGC000:ba_FuelCells": fuel_cells
+          "EGC000:ba_RenewableSour": renewables
+      aeotab8.xlsx:
+        rows:
+          "ESD000:ia_Total": {variable: total_sales_twh, raw_unit: billion kWh, unit: TWh}
+      aeotab5.xlsx:
+        rows:
+          # Electricity end-use row. Do NOT use CKI000:oa_DataCtrServ (includes generation losses).
+          "CKI000:ga_DataCtrServ": {variable: dc_servers, raw_unit: quad Btu, unit: TWh}
+
 iea:
   dataset: Energy and AI
-  file_glob: "*.csv"
+  file: Data_annex_Energy_and_AI.xlsx
+  source_id: IEA_EnergyAI
+  scenario_aliases:
+    "Base Case": Base
+  world_sheet: World Data
+  regional_sheet: Regional Data
+  # IEA region label -> tidy region code (others are dropped)
+  regions:
+    United States: US
+    Europe: EU            # NB: IEA "Europe", not EU-27
+    China: CN
+  segments:
+    Total: total
+    Hyperscale: hyperscale
+    Colocation and service provider: colocation
+    Enterprise: enterprise
+  # World Data block headers -> variable stem + unit. Rows after "IT" in a block
+  # are IT-only and become <stem>_it_<segment>.
+  world_blocks:
+    Installed capacity (GW): {stem: dc_capacity, unit: GW}
+    Power usage effectiveness: {stem: dc_pue, unit: ratio}
+    Load factor (%): {stem: dc_load_factor, unit: "%"}
+    Electricity consumption (TWh): {stem: dc_consumption, unit: TWh}
+  # Regional Data block headers -> full variable name + unit
+  regional_blocks:
+    Total installed capacity (GW): {variable: dc_capacity_total, unit: GW}
+    IT installed capacity (GW): {variable: dc_capacity_it_total, unit: GW}
+    Power usage effectiveness: {variable: dc_pue_total, unit: ratio}
+    Load factor (%): {variable: dc_load_factor_total, unit: "%"}
+    Total electricity consumption (TWh): {variable: dc_consumption_total, unit: TWh}
+    IT electricity consumption (TWh): {variable: dc_consumption_it_total, unit: TWh}
 
 paths:
   raw_eia: data/raw/eia
