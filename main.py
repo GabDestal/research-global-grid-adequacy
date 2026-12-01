@@ -57,6 +57,7 @@ def stage_process(ctx):
 def stage_model(ctx):
     cfg = ctx["cfg"]
     res = model.run_model(_tidy(ctx), cfg)
+    model.sanity_checks(res["metrics"], cfg)
     out_dir = resolve_path(cfg["paths"]["tables"])
     out_dir.mkdir(parents=True, exist_ok=True)
     res["metrics"].to_csv(out_dir / "model_metrics.csv", index=False)

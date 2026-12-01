@@ -31,9 +31,31 @@ years:
 demand_basis: generation       # one of: generation, sales
 
 load_factor:
-  baseline: 0.60       # system LF used for P(y) = demand / (8.76 * LF)
-  range: [0.55, 0.65]  # sensitivity band
+  # calibrated: one LF per (region, grid case), held constant over the years:
+  #   LF = annual_energy(year, demand_basis) / (8.76 * observed_peak_gw(year))
+  # using the first entry of observed_peaks[region] whose year has demand data in
+  # that grid case (WEO cases: 2024; AEO cases start in 2025 -> the 2025 entry).
+  # Regions without an observed peak are skipped with a warning (metrics NaN).
+  # fixed: LF = baseline for every region (used by the unit tests).
+  method: calibrated
+  baseline: 0.60
+  range: [0.55, 0.65]  # sensitivity band (fixed method)
   sensitivity_steps: 11
+  observed_peaks:
+    US:   # Lower 48 (AEO covers the 50 states; Alaska + Hawaii add ~1-2 GW)
+      - year: 2024
+        peak_gw: 745.0
+        source: "EIA, Today in Energy, 15 Jul 2024 (Lower 48 hourly demand peak)"
+      - year: 2025
+        peak_gw: 759.2
+        source: "EIA Lower 48 peak 2025, used for the AEO 2025 check (TODO: exact citation)"
+    CN:
+      - year: 2024
+        peak_gw: 1451.0
+        source: "NEA (National Energy Administration), 2024 maximum load"
+    # TODO: ENTSO-E Transparency Platform, 2024 max hourly load. ENTSO-E covers its
+    # member TSOs, which is not exactly IEA "Europe": document the perimeter gap.
+    Europe: []
 
 dc_load:
   # DC contribution to system peak, reported as a band:
@@ -69,9 +91,13 @@ capacity_derating:
     offshore_wind: 0.60
     solar: 0.10             # tracking PV; fixed-tilt is 0.07 (class solar_fixed)
     solar_fixed: 0.07
-    hydro: 0.35
+    hydro: 0.35             # PJM hydro class (kept for reference; not mapped, see hydro_conventional)
     storage_4h: 0.59
+    storage_6h: 0.68
     other: 0.75             # PJM "Steam" class, used for other / steam units
+    # TODO PLACEHOLDER, not a PJM class: conventional (dispatchable, reservoir) hydro
+    # outside PJM. Sensitivity at 0.35 (PJM hydro class) and 0.85 in derating_sensitivity.csv.
+    hydro_conventional: 0.75
   # Technology (capacity_<block>_<tech>_gw) -> PJM class. Entries marked (proxy)
   # have no matching PJM class and are a judgement call.
   tech_class:
@@ -81,12 +107,12 @@ capacity_derating:
     combined_cycle: gas_cc
     combustion_turbine: gas_ct
     nuclear: nuclear
-    pumped_storage: storage_4h    # (proxy) pumped hydro rated as 4-h storage
+    pumped_storage: storage_6h    # (proxy) pumped hydro rated as 6-h storage
     diurnal_storage: storage_4h
     hydrogen: gas_ct              # (proxy) hydrogen-fired turbines
     fuel_cells: other             # (proxy)
     # AEO Table 16 (renewables split) and WEO
-    hydro: hydro
+    hydro: hydro_conventional     # (placeholder) see classes.hydro_conventional
     geothermal: other             # (proxy)
     biomass: other                # (proxy)
     msw: other                    # (proxy) municipal waste / landfill gas
@@ -101,9 +127,16 @@ capacity_derating:
     csp: solar                    # (proxy)
     marine: other                 # (proxy)
     battery: storage_4h
+    # AEO Table 9 end-use sectors (EGC000:ha_*)
+    other_gas: other              # (proxy) other gaseous fuels
+    other_fuel: other             # (proxy)
+    renewables: solar             # fallback if a renewables aggregate is not split by Table 16
   # Classes scaled by the renewable derating multiplier (sensitivity and Monte Carlo)
   variable_renewable_classes: [onshore_wind, offshore_wind, solar, solar_fixed]
   renewable_multipliers: [0.75, 1.25]   # deterministic sensitivity runs
+  # One-at-a-time class sensitivities (derating_sensitivity.csv): class -> values
+  class_sensitivities:
+    hydro_conventional: [0.35, 0.85]
   # Max allowed |sum of tech nameplate - total capacity| (GW), checked in loader and model.
   sum_tolerance_gw: 0.5
 
@@ -118,6 +151,7 @@ variables:
   sales: sales                    # TWh
   generation: generation          # TWh
   capacity: capacity              # GW
+  end_use_capacity: end_use_capacity  # GW (AEO end-use sectors, outside `capacity`)
   dc_consumption: dc_consumption  # TWh
   dc_capacity: dc_capacity        # GW (IEA installed DC capacity)
   # Loader variable -> canonical variable (renamed in processing). Capacity by
@@ -126,6 +160,7 @@ variables:
     total_sales_twh: sales
     total_generation_twh: generation
     total_capacity_gw: capacity
+    end_use_capacity_gw: end_use_capacity
     dc_consumption_total: dc_consumption
     dc_capacity_total: dc_capacity
 
@@ -146,14 +181,22 @@ dc_2035_scaling:
   world_region: World
   variables: [dc_consumption, dc_capacity]
   source: IEA_EnergyAI_scaled
+  # Regional data exist for the Base scenario only. Other IEA scenarios s:
+  #   dc_region_s(y) = dc_region_Base(y) * dc_World_s(y) / dc_World_Base(y)
+  # for these years (after the 2035 Base row above is derived). History years have
+  # identical World values in every scenario (ratio 1), so they are copies of Base;
+  # they are needed for the erosion base year. Flagged derived_from_world_ratio=True
+  # (plus exploratory for 2035).
+  reference_scenario: Base
+  scenario_ratio_years: [2020, 2023, 2024, 2030, 2035]
 
 # Monte Carlo (uncertainty stage). All draws independent uniforms:
-#   LF ~ U(low, high)                       system load factor
+#   LF ~ U(lf - half_width, lf + half_width)  around the calibrated (or fixed) LF
 #   u  ~ U(0, 1), dc_peak = low + u * (high - low)   same u for every year of a draw
 #   m  ~ U(low, high)                       multiplier on variable-renewable ELCC classes
 monte_carlo:
   n_draws: 10000
-  load_factor: {low: 0.55, high: 0.65}
+  load_factor: {half_width: 0.03}   # LF ~ U(lf_calibrated - 0.03, lf_calibrated + 0.03)
   renewable_derating_multiplier: {low: 0.75, high: 1.25}
   quantiles: [0.05, 0.50, 0.95]
 
@@ -225,6 +268,22 @@ eia:
         total_check:
           total: "EGC000:ga_TotalElectric"
           parts: ["EGC000:ba_Total", "EGC000:ca_Total"]
+        # End-use sectors capacity (commercial / industrial CHP, on-site generation),
+        # outside ga_TotalElectric. Emitted as capacity_end_use_<tech>_gw and
+        # end_use_capacity_gw; the techs must sum to the total. The model adds it to
+        # nameplate and firm capacity only when demand_basis == generation.
+        end_use:
+          key_prefix: "EGC000:ha_"
+          block: end_use
+          total: "EGC000:ha_Total"
+          variable: end_use_capacity_gw
+          techs:
+            Coal: coal
+            Petroleum: oil
+            NaturalGas: gas
+            OtherGaseousF: other_gas
+            RenewableSour: renewables
+            Other: other_fuel
       aeotab8.xlsx:
         rows:
           "ESD000:ia_Total": {variable: total_sales_twh, raw_unit: billion kWh, unit: TWh}
@@ -235,21 +294,36 @@ eia:
       aeotab16.xlsx:
         rows: {}
         renewable_split:
-          block: electric_power
-          key_prefix: "REN000:ba_"
-          total: "REN000:ba_Total"
-          techs:
-            ConventionalH: hydro
-            Geothermal: geothermal
-            MunicipalSoli: msw
-            WoodandOtherB: biomass
-            SolarPhotovol: solar
-            Wind: onshore_wind
-            OffshoreWind: offshore_wind
-          replaces:
-            table: aeotab9.xlsx
-            keys: ["EGC000:ba_RenewableSour", "EGC000:ca_RenewableSour"]
-            tech: renewables
+          - block: electric_power
+            key_prefix: "REN000:ba_"
+            total: "REN000:ba_Total"
+            techs:
+              ConventionalH: hydro
+              Geothermal: geothermal
+              MunicipalSoli: msw
+              WoodandOtherB: biomass
+              SolarPhotovol: solar
+              Wind: onshore_wind
+              OffshoreWind: offshore_wind
+            replaces:
+              table: aeotab9.xlsx
+              keys: ["EGC000:ba_RenewableSour", "EGC000:ca_RenewableSour"]
+              variables: [capacity_power_only_renewables_gw, capacity_chp_renewables_gw]
+          # End-use sectors (Table 9 EGC000:ha_RenewableSour)
+          - block: end_use
+            key_prefix: "REN000:da_"
+            total: "REN000:da_Total"
+            techs:
+              ConventionalH: hydro
+              Geothermal: geothermal
+              MunicipalSoli: msw
+              Biomass: biomass
+              SolarPhotovol: solar
+              WindWind: onshore_wind
+            replaces:
+              table: aeotab9.xlsx
+              keys: ["EGC000:ha_RenewableSour"]
+              variables: [capacity_end_use_renewables_gw]
       aeotab5.xlsx:
         rows:
           # Electricity end-use row. Do NOT use CKI000:oa_DataCtrServ (includes generation losses).
@@ -362,3 +436,8 @@ paths:
   cache: outputs/cache
   log_file: outputs/run.log
   run_metadata: outputs/run_metadata.json
+
+# Logged (not asserted) after the model stage: WARNING if a check fails.
+sanity_checks:
+  - {region: US, grid_source: EIA_AEO2026, year: 2025, metric: irm_derated, min: 0.0,
+     note: "US 2025 AEO derated margin must be positive under the calibrated LF"}

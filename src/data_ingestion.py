@@ -325,16 +325,39 @@ def load_aeo_case(case: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame | N
                 for key, r in select_aeo_rows(table, present).iterrows():
                     frames.append(_aeo_to_tidy(r, variable=f"capacity_{block}_{keys[key]}_gw", unit="GW", **common))
 
+        eu = tspec.get("end_use")
+        if eu:
+            frames += end_use_frames(table, eu, common, tol, where)
+
         log.info("loaded %s (AEO%s, case=%r, scenario=%s %r)", where, release, case["label"],
                  found_key, meta.get("Scenario name"))
 
     if len(releases) > 1:
         raise ValueError(f"AEO case {case['label']!r}: files from different releases {sorted(releases)}")
     for filename, tspec in spec["tables"].items():
-        if tspec.get("renewable_split"):
-            frames = apply_renewable_split(frames, tables, filename, tspec["renewable_split"], common, tol,
-                                           f"{case['dir']}/{filename}")
+        for rs in tspec.get("renewable_split") or []:
+            frames = apply_renewable_split(frames, tables, filename, rs, common, tol, f"{case['dir']}/{filename}")
     return pd.concat(frames, ignore_index=True)[LOADER_COLUMNS]
+
+
+def end_use_frames(table: pd.DataFrame, eu: dict[str, Any], common: dict[str, Any], tol: float,
+                   where: str) -> list[pd.DataFrame]:
+    """End-use sector capacity (Table 9 EGC000:ha_*): capacity_<block>_<tech>_gw rows plus
+    the block total as eu['variable']. Tech rows must sum to the total (|diff| <= tol GW)."""
+    keys = {f"{eu['key_prefix']}{suffix}": tech for suffix, tech in eu["techs"].items()}
+    techs = select_aeo_rows(table, list(keys))
+    total = select_aeo_rows(table, [eu["total"]]).iloc[0]
+    unmapped = [k for k in table.index if k.startswith(eu["key_prefix"]) and k != eu["total"] and k not in keys]
+    if unmapped:
+        log.warning("%s: end-use rows not in config: %s", where, unmapped)
+    diff = (techs.sum() - total).abs()
+    if (diff > tol).any():
+        raise ValueError(f"{where}: end-use tech rows do not sum to {eu['total']} "
+                         f"(max |diff| {diff.max():.3f} GW, tol {tol})")
+    out = [_aeo_to_tidy(r, variable=f"capacity_{eu['block']}_{keys[k]}_gw", unit="GW", **common)
+           for k, r in techs.iterrows()]
+    out.append(_aeo_to_tidy(total, variable=eu["variable"], unit="GW", **common))
+    return out
 
 
 def apply_renewable_split(
@@ -346,12 +369,12 @@ def apply_renewable_split(
     tol: float,
     where: str,
 ) -> list[pd.DataFrame]:
-    """Replace the aggregate renewables capacity rows (Table 9) by the split by type (Table 16).
+    """Replace aggregate renewables capacity rows (Table 9) by the split by type (Table 16).
 
     Checks, every year, |diff| <= tol GW:
       - split rows sum to the Table 16 total (no type missing from config);
       - split rows sum to the Table 9 rows they replace (same perimeter).
-    Emits capacity_<rs.block>_<tech>_gw and drops capacity_*_<rs.replaces.tech>_gw.
+    Emits capacity_<rs.block>_<tech>_gw and drops the rs.replaces.variables rows.
     """
     t16 = tables[filename]
     keys = {f"{rs['key_prefix']}{suffix}": tech for suffix, tech in rs["techs"].items()}
@@ -377,9 +400,8 @@ def apply_renewable_split(
                 f"{ref[diff.idxmax()]:.3f} GW in {int(diff.idxmax())} (tol {tol})"
             )
 
-    drop = rep["tech"]
-    kept = [f for f in frames
-            if not (f["variable"].iat[0].startswith("capacity_") and f["variable"].iat[0].endswith(f"_{drop}_gw"))]
+    drop = set(rep["variables"])
+    kept = [f for f in frames if f["variable"].iat[0] not in drop]
     for key, r in split.iterrows():
         kept.append(_aeo_to_tidy(r, variable=f"capacity_{rs['block']}_{keys[key]}_gw", unit="GW", **common))
     return kept

@@ -14,8 +14,9 @@ How much of the grid's adequacy buffer does data center (DC) demand growth use u
 ### Metrics
 | Metric | Formula |
 |---|---|
-| Peak demand | P(y) [GW] = D(y) [TWh] / (8.76 × LF), LF baseline 0.60; D = generation (default) or sales, config `demand_basis` |
-| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × ELCC(class), PJM 2028/29 BRA class ratings |
+| Peak demand | P(y) [GW] = D(y) [TWh] / (8.76 × LF); D = generation (default) or sales, config `demand_basis` |
+| Load factor | calibrated per region and grid case: LF = D(y_c) / (8.76 × observed peak(y_c)), y_c = 2024 (2025 for AEO); observed peaks in `config.yaml` → `load_factor.observed_peaks` |
+| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × ELCC(class), PJM 2028/29 BRA class ratings. With the generation basis, AEO end-use capacity (EGC000:ha_*) is included |
 | DC load share | DC_TWh(y) / D(y) × 100 |
 | DC peak band | low = DC TWh / 8.76 (average load); high = IEA installed DC GW (full coincidence) |
 | Margin erosion | E(y) % = (DCpeak(y) − DCpeak(2024)) / (F − P)(m) × 100 for y = 2030, 2035, low and high band; m = 2024 (WEO grid cases), 2025 for the AEO robustness variant |
@@ -81,8 +82,8 @@ tests/               unit tests and dummy fixtures
 ## Outputs
 
 - `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), margin_year, irm_nameplate, irm_derated, dc_share, erosion_low, erosion_high (all %)
-- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 of irm_derated (all years) and erosion (2030, 2035) over LF ~ U(0.55, 0.65), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25); `share_valid` = share of draws with a positive buffer
-- `outputs/tables/derating_sensitivity.csv`: irm_summary rerun with wind/solar ELCC × 0.75, 1.0, 1.25
+- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 of irm_derated (all years) and erosion (2030, 2035) over LF ~ U(calibrated LF ± 0.03), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25); `share_valid` = share of draws with a positive buffer
+- `outputs/tables/derating_sensitivity.csv`: irm_summary rerun one assumption at a time (`case`): wind/solar ELCC × 0.75 and × 1.25, conventional hydro ELCC 0.35 and 0.85
 - `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, ...)
 - `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
 - `outputs/run.log`: run log
@@ -92,8 +93,8 @@ tests/               unit tests and dummy fixtures
 
 - A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
 - Derated IRM applies PJM ELCC class ratings to every region (US-wide, Europe, China), although they are specific to PJM's 2028/29 risk profile. Some technologies have no PJM class and use a proxy (marked in `config.yaml`). Transmission limits and imports are ignored.
-- With the generation basis, AEO demand (ESD000:ga_TotalElectric) includes end-use-sector generation (~270 TWh) while AEO Table 9 capacity covers the electric power sector only, which biases the US AEO derated IRM down.
-- WEO 2030 is interpolated linearly between 2024 and 2035 (`interpolated` flag). Regional DC 2035 is regional 2030 scaled by the World 2035/2030 ratio (`exploratory` flag).
+- The LF is calibrated on one year and held constant; the US observed peak is Lower 48 while AEO covers the 50 states. Conventional hydro uses a 0.75 placeholder (no PJM class).
+- WEO 2030 is interpolated linearly between 2024 and 2035 (`interpolated` flag). Regional DC 2035 is regional 2030 scaled by the World 2035/2030 ratio (`exploratory` flag); regional DC for non-Base IEA scenarios is Base × World scenario / World Base (`derived_from_world_ratio` flag).
 - Europe (the IEA aggregate, broader than the EU-27) and China are treated as single copper-plate regions.
 - DC consumption in EIA Table 5 is a proxy and needs to be checked against how the AEO defines it.
 - Scenario values are projections, not forecasts. The backtest measures past AEO bias, which may not carry over to DC demand.

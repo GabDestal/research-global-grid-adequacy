@@ -18,6 +18,7 @@ def cfg():
     c = copy.deepcopy(load_config())
     c["regions"] = ["DUMMY_A", "DUMMY_B"]
     c["demand_basis"] = "sales"
+    c["load_factor"]["method"] = "fixed"
     c["load_factor"]["baseline"] = 0.6
     c["capacity_derating"]["classes"] = {"coal": 0.8, "renewables": 0.2, "combined_cycle": 1.0}
     c["capacity_derating"]["tech_class"] = {t: t for t in ("coal", "renewables", "combined_cycle")}
@@ -26,6 +27,8 @@ def cfg():
     c["years"]["base_year"] = 2023
     c["erosion"] = {"horizon_years": [2030, 2035], "margin_year": None, "margin_year_by_grid_source": {}}
     c["monte_carlo"]["n_draws"] = 4000
+    c["monte_carlo"]["load_factor"] = {"half_width": 0.05}   # LF in [0.55, 0.65]
+    c["capacity_derating"]["class_sensitivities"] = {"coal": [0.5]}
     return c
 
 
@@ -36,7 +39,7 @@ def tidy():
 
 def _degenerate(cfg):
     mc = cfg["monte_carlo"]
-    mc["load_factor"] = {"low": 0.6, "high": 0.6}
+    mc["load_factor"] = {"half_width": 0.0}
     mc["renewable_derating_multiplier"] = {"low": 1.0, "high": 1.0}
 
 
@@ -96,9 +99,20 @@ def test_firm_split_into_vre_and_non_vre(tidy, cfg):
 
 def test_derating_sensitivity(tidy, cfg):
     s = uncertainty.derating_sensitivity(tidy, cfg)
-    assert list(s.columns) == ["vre_multiplier", *model.SUMMARY_COLUMNS]
-    assert sorted(s["vre_multiplier"].unique()) == [0.75, 1.0, 1.25]
-    irm = s[(s["region"] == "DUMMY_A") & (s["year"] == 2023)].set_index("vre_multiplier")["irm_derated"]
-    assert irm[1.0] == pytest.approx(50.0)
-    assert irm[0.75] == pytest.approx(45.0)   # F = 130 + 15
-    assert irm[1.25] == pytest.approx(55.0)   # F = 130 + 25
+    assert list(s.columns) == ["case", "vre_multiplier", "class_override", *model.SUMMARY_COLUMNS]
+    assert list(s["case"].unique()) == ["reference", "vre_x0.75", "vre_x1.25", "coal=0.5"]
+    irm = s[(s["region"] == "DUMMY_A") & (s["year"] == 2023)].set_index("case")["irm_derated"]
+    assert irm["reference"] == pytest.approx(50.0)
+    assert irm["vre_x0.75"] == pytest.approx(45.0)   # F = 130 + 15
+    assert irm["vre_x1.25"] == pytest.approx(55.0)   # F = 130 + 25
+    assert irm["coal=0.5"] == pytest.approx(5.0)     # F = 150*0.5 + 20 + 10 = 105
+
+
+def test_mc_lf_centred_on_row_lf(tidy, cfg):
+    cfg["monte_carlo"]["load_factor"] = {"half_width": 0.03}
+    cfg["monte_carlo"]["renewable_derating_multiplier"] = {"low": 1.0, "high": 1.0}
+    r = _get(uncertainty.monte_carlo(tidy, cfg), "DUMMY_A", 2023, "irm_derated")
+    # LF in [0.57, 0.63] -> peak in [95.2, 105.3] GW, F = 150
+    assert (150 - 100 * 0.6 / 0.57) / (100 * 0.6 / 0.57) * 100 <= r["p5"]
+    assert r["p95"] <= (150 - 100 * 0.6 / 0.63) / (100 * 0.6 / 0.63) * 100
+    assert r["p50"] == pytest.approx(50.0, abs=1.0)

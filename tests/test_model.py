@@ -27,6 +27,7 @@ def base_cfg():
 def cfg(base_cfg):
     c = copy.deepcopy(base_cfg)
     c["regions"] = ["DUMMY_A", "DUMMY_B"]
+    c["load_factor"]["method"] = "fixed"
     c["load_factor"]["baseline"] = 0.6
     c["capacity_derating"]["classes"] = dict(TEST_FACTORS)
     c["capacity_derating"]["tech_class"] = {t: t for t in TEST_FACTORS}
@@ -304,6 +305,88 @@ def test_vre_multiplier_scales_only_renewables(tidy, cfg):
 
 def test_tech_factors_from_classes(base_cfg):
     f = model.tech_factors(base_cfg)
-    assert f["combined_cycle"] == 0.78 and f["pumped_storage"] == 0.59 and f["solar"] == 0.10
+    assert f["combined_cycle"] == 0.78 and f["pumped_storage"] == 0.68 and f["solar"] == 0.10
+    assert f["hydro"] == 0.75 and model.tech_factors(base_cfg, class_overrides={"hydro_conventional": 0.35})["hydro"] == 0.35
     f2 = model.tech_factors(base_cfg, vre_multiplier=1.25)
     assert f2["onshore_wind"] == pytest.approx(0.34 * 1.25) and f2["nuclear"] == 0.96
+
+
+# --- calibrated load factor ------------------------------------------------
+
+def test_calibrated_lf_reproduces_fixed_case(tidy, cfg):
+    # DUMMY_A 2023: 525.6 TWh / (8.76 * 100 GW) = 0.6 -> same results as the fixed LF 0.6
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["observed_peaks"] = {"DUMMY_A": [{"year": 2023, "peak_gw": 100.0, "source": "test"}]}
+    m = model.run_model(tidy, cfg)["metrics"]
+    a = m[m["region"] == "DUMMY_A"]
+    assert a["load_factor"].unique() == pytest.approx([0.6])
+    assert set(a["lf_year"]) == {2023}
+    assert _row(m, "DUMMY_A", 2030).peak_demand_gw == pytest.approx(110.0)
+    assert _row(model.run_model(tidy, cfg)["summary"], "DUMMY_A", 2030).erosion_low == pytest.approx(10.0)
+    # DUMMY_B has no observed peak -> NaN, not an error
+    assert m.loc[m["region"] == "DUMMY_B", "load_factor"].isna().all()
+    assert m.loc[m["region"] == "DUMMY_B", "irm_derated"].isna().all()
+
+
+def test_calibration_uses_first_year_with_data(tidy, cfg):
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["observed_peaks"] = {"DUMMY_A": [
+        {"year": 2024, "peak_gw": 1.0, "source": "no 2024 data in fixture"},
+        {"year": 2030, "peak_gw": 120.0, "source": "test"}]}
+    m = model.run_model(tidy, cfg)["metrics"]
+    r = _row(m, "DUMMY_A", 2030)
+    assert r.lf_year == 2030 and r.load_factor == pytest.approx(578.16 / (8.76 * 120))
+    assert r.peak_demand_gw == pytest.approx(120.0)
+
+
+def test_calibrated_lf_out_of_range_raises(tidy, cfg):
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["observed_peaks"] = {"DUMMY_A": [{"year": 2023, "peak_gw": 50.0, "source": "x"}]}  # LF 1.2
+    with pytest.raises(ValueError, match="Load factor"):
+        model.run_model(tidy, cfg)
+
+
+def test_scalar_lf_overrides_calibration(tidy, cfg):
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["observed_peaks"] = {}
+    m = model.run_model(tidy, cfg, lf=0.6)["metrics"]
+    assert (m["load_factor"] == 0.6).all()
+
+
+# --- end-use perimeter ------------------------------------------------------
+
+def _with_end_use(tidy):
+    a = tidy[(tidy["region"] == "DUMMY_A") & (tidy["variable"] == "capacity")]
+    eu = pd.concat([a.assign(variable="end_use_capacity", value=20.0),
+                    a.assign(variable="capacity_end_use_coal_gw", value=10.0),
+                    a.assign(variable="capacity_end_use_renewables_gw", value=10.0)], ignore_index=True)
+    gen = tidy[tidy["variable"] == "sales"].assign(variable="generation")
+    return pd.concat([tidy, eu, gen], ignore_index=True)
+
+
+def test_end_use_capacity_added_with_generation_basis(tidy, cfg):
+    cfg["demand_basis"] = "generation"
+    r = _row(model.run_model(_with_end_use(tidy), cfg)["metrics"], "DUMMY_A", 2023)
+    assert r.nameplate_capacity_gw == pytest.approx(280.0)              # 260 + 20
+    assert r.firm_capacity_gw == pytest.approx(150 + 10 * 0.8 + 10 * 0.2)
+    assert r.irm_derated == pytest.approx(60.0)
+
+
+def test_end_use_capacity_ignored_with_sales_basis(tidy, cfg):
+    cfg["demand_basis"] = "sales"
+    r = _row(model.run_model(_with_end_use(tidy), cfg)["metrics"], "DUMMY_A", 2023)
+    assert r.nameplate_capacity_gw == pytest.approx(260.0)
+    assert r.firm_capacity_gw == pytest.approx(150.0)
+
+
+# --- sanity checks (logged, never raised) -----------------------------------
+
+def test_sanity_checks_log_without_raising(tidy, cfg, caplog):
+    cfg["sanity_checks"] = [
+        {"region": "DUMMY_A", "year": 2023, "metric": "irm_derated", "min": 0.0},
+        {"region": "DUMMY_B", "year": 2023, "metric": "irm_derated", "min": 0.0, "grid_source": "DUMMY_FIXTURE"},
+    ]
+    m = model.run_model(tidy, cfg)["metrics"]
+    res = model.sanity_checks(m, cfg)
+    assert [r["ok"] for r in res] == [True, False]
+    assert res[1]["min_value"] == pytest.approx(-20.0)

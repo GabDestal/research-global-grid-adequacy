@@ -24,7 +24,8 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     multiplier -> quantiles of irm_derated (every year) and erosion (horizon years).
 
     Draw k (independent uniforms, cfg['monte_carlo']):
-      LF_k ~ U(lf.low, lf.high)
+      LF_k = LF_row + h * (2 v_k - 1), v_k ~ U(0, 1), h = load_factor.half_width
+             (LF_row = calibrated LF of the region / grid case; one v per draw for all rows)
       u_k  ~ U(0, 1);  DCpeak_k(y) = low(y) + u_k * (high(y) - low(y))
              (one u per draw for every year: the DC peak sits at the same
              position in its band at the base and horizon years)
@@ -39,15 +40,19 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     mc = cfg["monte_carlo"]
     n = int(mc["n_draws"])
     rng = np.random.default_rng(cfg["seed"])
-    lf = rng.uniform(mc["load_factor"]["low"], mc["load_factor"]["high"], n)
+    v = rng.uniform(0.0, 1.0, n)
     u = rng.uniform(0.0, 1.0, n)
     mult = rng.uniform(mc["renewable_derating_multiplier"]["low"], mc["renewable_derating_multiplier"]["high"], n)
-    model._check_lf(lf)
 
     met = model.run_model(tidy, cfg)["metrics"]
     met = met[met["region"].isin(cfg["regions"])].reset_index(drop=True)
 
-    peak = met["demand_twh"].to_numpy(float)[:, None] / (model.HOURS_PER_YEAR_THOUSANDS * lf[None, :])
+    hw = float(mc["load_factor"]["half_width"])
+    lf = met["load_factor"].to_numpy(float)[:, None] + hw * (2.0 * v[None, :] - 1.0)
+    finite = lf[np.isfinite(lf)]
+    if len(finite):
+        model._check_lf(finite)
+    peak = met["demand_twh"].to_numpy(float)[:, None] / (model.HOURS_PER_YEAR_THOUSANDS * lf)
     firm = (met["firm_non_vre_gw"].to_numpy(float)[:, None]
             + met["firm_vre_gw"].to_numpy(float)[:, None] * mult[None, :])
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -89,13 +94,24 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
 
 
 def derating_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Deterministic runs with variable-renewable ELCC classes scaled by each of
-    cfg['capacity_derating']['renewable_multipliers'] (plus 1.0 as reference).
-    Returns irm_summary rows with a leading `vre_multiplier` column."""
-    mults = sorted({1.0, *map(float, cfg["capacity_derating"]["renewable_multipliers"])})
-    frames = [model.run_model(tidy, cfg, vre_multiplier=m)["summary"].assign(vre_multiplier=m) for m in mults]
+    """Deterministic one-at-a-time derating sensitivities, as irm_summary rows with
+    leading columns case, vre_multiplier, class_override:
+      - reference (multiplier 1, config classes);
+      - wind/solar ELCC classes x each of capacity_derating.renewable_multipliers;
+      - each class in capacity_derating.class_sensitivities set to each listed value.
+    """
+    d = cfg["capacity_derating"]
+    runs = [("reference", 1.0, None)]
+    runs += [(f"vre_x{m:g}", float(m), None) for m in d["renewable_multipliers"]]
+    for cls, values in (d.get("class_sensitivities") or {}).items():
+        runs += [(f"{cls}={val:g}", 1.0, {cls: float(val)}) for val in values]
+    frames = []
+    for case, mult, over in runs:
+        summary = model.run_model(tidy, cfg, vre_multiplier=mult, class_overrides=over)["summary"]
+        label = "" if not over else ", ".join(f"{k}={v:g}" for k, v in over.items())
+        frames.append(summary.assign(case=case, vre_multiplier=mult, class_override=label))
     out = pd.concat(frames, ignore_index=True)
-    return out[["vre_multiplier", *model.SUMMARY_COLUMNS]]
+    return out[["case", "vre_multiplier", "class_override", *model.SUMMARY_COLUMNS]]
 
 
 def lf_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
