@@ -2,7 +2,7 @@
 
 **Impact of Data Center Expansion on Grid Adequacy (US, EU, China), 2021–2035**
 
-AIDAMS, *Research & Emerging Topics in Data Science*. Role: Climate Data Scientist.
+Research & Emerging Topics in Data Science Project. Role: Climate Data Scientist.
 Deliverable: an automated, reproducible and modular pipeline.
 
 > Status: scaffold. `model.py` and the tidy-table checks are implemented and tested. The other stages are documented stubs.
