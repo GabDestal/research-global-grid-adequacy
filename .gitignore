@@ -9,11 +9,11 @@ __pycache__/
 venv/
 
 # raw inputs: untouched downloads stay local (keep folder layout + README)
-data/raw/**/*
-!data/raw/**/
-!data/raw/README.md
-!data/raw/**/.gitkeep
-
+#data/raw/**/*
+#!data/raw/**/
+#!data/raw/README.md
+#!data/raw/**/.gitkeep
+outputs/*
 # run artefacts
 outputs/cache/
 outputs/run.log
