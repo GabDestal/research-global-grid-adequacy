@@ -4,6 +4,10 @@ Formulas
 --------
 Peak demand          P(y) [GW]   = D(y) [TWh] / (8.76 * LF)
                      D = generation or sales (config demand_basis)
+Load factor          LF = D(y_c) / (8.76 * observed_peak(y_c)), calibrated once per
+                     (region, grid case) at the first configured year y_c with data
+Perimeter            demand_basis == generation: AEO end-use capacity (EGC000:ha_*)
+                     is added to nameplate and firm capacity
 Firm capacity        F(y) [GW]   = sum_tech C_tech(y) * ELCC(class(tech))
                                    (PJM 2028/29 class ratings; variable-renewable
                                    classes optionally scaled by a multiplier m)
@@ -24,6 +28,11 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from src.utils import get_logger
+
+log = get_logger("model")
+_WARNED: set[tuple[str, ...]] = set()  # log each missing-peak warning once per process
 
 HOURS_PER_YEAR_THOUSANDS = 8.76  # TWh/yr -> GW average
 
@@ -82,18 +91,24 @@ def erosion_pct(dc_peak_start_gw, dc_peak_end_gw, firm_capacity_gw_, peak_demand
 # Derating
 # ---------------------------------------------------------------------------
 
-def tech_factors(cfg: dict[str, Any], vre_multiplier: float = 1.0) -> dict[str, float]:
+def tech_factors(cfg: dict[str, Any], vre_multiplier: float = 1.0,
+                 class_overrides: dict[str, float] | None = None) -> dict[str, float]:
     """{tech: ELCC factor} from capacity_derating.classes and tech_class.
 
-    Variable-renewable classes are multiplied by `vre_multiplier` (capped at 1).
+    `class_overrides` replaces class values (sensitivities). Variable-renewable
+    classes are then multiplied by `vre_multiplier` (capped at 1).
     """
     d = cfg["capacity_derating"]
+    classes = {**d["classes"], **(class_overrides or {})}
+    unknown = set(class_overrides or {}) - set(d["classes"])
+    if unknown:
+        raise KeyError(f"class_overrides: unknown classes {sorted(unknown)}")
     vre = set(d["variable_renewable_classes"])
     out = {}
     for tech, cls in d["tech_class"].items():
-        if cls not in d["classes"]:
+        if cls not in classes:
             raise KeyError(f"capacity_derating.tech_class[{tech!r}] = {cls!r} is not a class")
-        f = d["classes"][cls]
+        f = classes[cls]
         out[tech] = min(f * vre_multiplier, 1.0) if cls in vre else f
     return out
 
@@ -183,7 +198,7 @@ def assemble_panel(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     Years outside cfg['years'] start..end are dropped.
     """
     v = cfg["variables"]
-    grid_vars = [v["sales"], v["generation"], v["capacity"]]
+    grid_vars = [v["sales"], v["generation"], v["capacity"], v["end_use_capacity"]]
     is_tech = tidy["variable"].str.match(r"^capacity_.+_gw$")
     grid = tidy[tidy["variable"].isin(grid_vars) | is_tech]
     dc = tidy[tidy["variable"].isin([v["dc_consumption"], v["dc_capacity"]])]
@@ -215,12 +230,54 @@ def assemble_panel(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     return panel.sort_values(KEYS).reset_index(drop=True)
 
 
-def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float,
-                    vre_multiplier: float = 1.0) -> pd.DataFrame:
-    """Add peak demand, firm capacity (split VRE / non-VRE), nameplate and derated IRM,
-    DC share and the DC peak band."""
+def end_use_prefix(cfg: dict[str, Any]) -> str | None:
+    """Column prefix of the AEO end-use capacity block (capacity_end_use_), if configured."""
+    eu = cfg["eia"]["aeo_xlsx"]["tables"].get("aeotab9.xlsx", {}).get("end_use")
+    return f"capacity_{eu['block']}_" if eu else None
+
+
+def calibrate_load_factors(panel: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """One LF per (region, grid_case): LF = D(y) / (8.76 * observed_peak(y)) for the first
+    entry of cfg['load_factor']['observed_peaks'][region] whose year has demand data.
+
+    Returns columns region, grid_case, load_factor, lf_year, lf_peak_gw. Grid cases
+    without a usable entry get NaN and a warning.
+    """
+    peaks = cfg["load_factor"].get("observed_peaks") or {}
+    dv = demand_variable(cfg)
+    missing = tuple(r for r in cfg["regions"] if not peaks.get(r))
+    if missing and missing not in _WARNED:
+        _WARNED.add(missing)
+        log.warning("LF calibration: no observed peak in config for %s; their metrics will be NaN", list(missing))
+    rows = []
+    for (region, case), g in panel.groupby(["region", "grid_case"]):
+        if case == NO_CASE:
+            continue
+        demand = g.dropna(subset=[dv]).groupby("year")[dv].first()
+        hit = next((e for e in peaks.get(region) or [] if e["year"] in demand.index), None)
+        if hit is None:
+            log.warning("LF calibration: no observed peak with %s data for %s / %r (have years %s); "
+                        "metrics NaN", dv, region, case, [e["year"] for e in peaks.get(region) or []])
+            rows.append((region, case, np.nan, np.nan, np.nan))
+            continue
+        lf = demand[hit["year"]] / (HOURS_PER_YEAR_THOUSANDS * hit["peak_gw"])
+        _check_lf(lf)
+        log.info("LF calibration %s / %r: %s %d = %.1f TWh, peak %.1f GW -> LF %.4f",
+                 region, case, dv, hit["year"], demand[hit["year"]], hit["peak_gw"], lf)
+        rows.append((region, case, lf, hit["year"], hit["peak_gw"]))
+    return pd.DataFrame(rows, columns=["region", "grid_case", "load_factor", "lf_year", "lf_peak_gw"])
+
+
+def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float | None = None,
+                    vre_multiplier: float = 1.0,
+                    class_overrides: dict[str, float] | None = None) -> pd.DataFrame:
+    """Add LF, peak demand, firm capacity (split VRE / non-VRE), nameplate and derated
+    IRM, DC share and the DC peak band.
+
+    lf: scalar LF for every row; None -> config (load_factor.method calibrated or fixed).
+    """
     v = cfg["variables"]
-    factors = tech_factors(cfg, vre_multiplier)
+    factors = tech_factors(cfg, vre_multiplier, class_overrides)
     vre = vre_techs(cfg)
     tol = cfg["capacity_derating"]["sum_tolerance_gw"]
     method = cfg["dc_load"]["dc_peak_method"]
@@ -228,23 +285,45 @@ def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float,
         raise ValueError(f"dc_load.dc_peak_method must be low, high or both, got {method!r}")
 
     out = panel.copy()
-    demand, cap = out[demand_variable(cfg)], out[v["capacity"]]
+    if lf is not None:
+        _check_lf(lf)
+        out["load_factor"] = float(lf)
+    elif cfg["load_factor"].get("method", "fixed") == "calibrated":
+        out = out.merge(calibrate_load_factors(out, cfg), on=["region", "grid_case"], how="left")
+    elif cfg["load_factor"]["method"] == "fixed":
+        out["load_factor"] = float(cfg["load_factor"]["baseline"])
+    else:
+        raise ValueError(f"load_factor.method must be calibrated or fixed, got {cfg['load_factor']['method']!r}")
+    lfs = out["load_factor"].dropna()
+    if len(lfs):
+        _check_lf(lfs.to_numpy())
+
+    # perimeter: end-use capacity only with the generation basis
+    prefix = end_use_prefix(cfg)
+    eu_cols = [c for c in out.columns if prefix and c.startswith(prefix)]
+    include_eu = cfg.get("demand_basis") == "generation"
+    if not include_eu:
+        out = out.drop(columns=eu_cols)
+    techs_main = out.drop(columns=eu_cols, errors="ignore")
+    tech_sum = nameplate_from_techs_gw(techs_main, factors)
+    cap_main = out[v["capacity"]]
+    bad = (tech_sum - cap_main).abs() > tol
+    if bad.any():
+        raise ValueError(
+            f"Sum of capacity by technology differs from total capacity by > {tol} GW:\n"
+            f"{out.loc[bad, KEYS].assign(tech_sum=tech_sum[bad], capacity=cap_main[bad])}"
+        )
+    cap = cap_main + out[v["end_use_capacity"]].fillna(0.0) if include_eu else cap_main
+
+    demand = out[demand_variable(cfg)]
     out["demand_twh"] = demand
-    out["load_factor"] = lf
-    out["peak_demand_gw"] = peak_demand_gw(demand, lf)
+    out["nameplate_capacity_gw"] = cap
+    out["peak_demand_gw"] = demand / (HOURS_PER_YEAR_THOUSANDS * out["load_factor"])
     out["firm_capacity_gw"] = firm_capacity_gw(out, factors)
     all_techs = set(factors)
     out["firm_vre_gw"] = firm_capacity_gw(out, factors, vre).fillna(0.0).where(out["firm_capacity_gw"].notna())
     out["firm_non_vre_gw"] = firm_capacity_gw(out, factors, all_techs - vre).fillna(0.0).where(
         out["firm_capacity_gw"].notna())
-
-    techs = nameplate_from_techs_gw(out, factors)
-    bad = (techs - cap).abs() > tol
-    if bad.any():
-        raise ValueError(
-            f"Sum of capacity by technology differs from total capacity by > {tol} GW:\n"
-            f"{out.loc[bad, KEYS].assign(tech_sum=techs[bad], capacity=cap[bad])}"
-        )
 
     peak = out["peak_demand_gw"].where(out["peak_demand_gw"] > 0)
     out["irm_nameplate"] = (cap - peak) / peak * 100.0
@@ -253,6 +332,25 @@ def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float,
     out["dc_peak_low_gw"] = dc_peak_low_gw(out[v["dc_consumption"]]) if method in ("low", "both") else np.nan
     out["dc_peak_high_gw"] = out[v["dc_capacity"]] if method in ("high", "both") else np.nan
     return out
+
+
+def sanity_checks(metrics: pd.DataFrame, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Evaluate cfg['sanity_checks'] on the metrics panel and log each (WARNING if it fails).
+    Never raises: these are plausibility checks on real data, not unit tests."""
+    results = []
+    for chk in cfg.get("sanity_checks") or []:
+        m = (metrics["region"] == chk["region"]) & (metrics["year"] == chk["year"])
+        if chk.get("grid_source"):
+            m &= metrics["grid_source"] == chk["grid_source"]
+        vals = metrics.loc[m, chk["metric"]].dropna()
+        ok = bool(len(vals)) and bool((vals >= chk["min"]).all())
+        res = {**chk, "n": int(len(vals)), "min_value": float(vals.min()) if len(vals) else np.nan, "ok": ok}
+        (log.info if ok else log.warning)(
+            "sanity check %s: %s %s %d %s >= %s -> %s (min %.2f over %d rows)",
+            "PASS" if ok else "FAIL", chk["region"], chk.get("grid_source", ""), chk["year"], chk["metric"],
+            chk["min"], chk.get("note", ""), res["min_value"], res["n"])
+        results.append(res)
+    return results
 
 
 def margin_year_for(grid_source: str, cfg: dict[str, Any]) -> int:
@@ -305,14 +403,14 @@ def irm_summary(metrics: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
 
 
 def run_model(tidy: pd.DataFrame, cfg: dict[str, Any], lf: float | None = None,
-              vre_multiplier: float = 1.0) -> dict[str, pd.DataFrame]:
-    """Full deterministic model at a single system LF (defaults to config baseline)
-    and variable-renewable derating multiplier (default 1).
+              vre_multiplier: float = 1.0,
+              class_overrides: dict[str, float] | None = None) -> dict[str, pd.DataFrame]:
+    """Full deterministic model. LF: scalar override, else config (calibrated per
+    region / grid case, or fixed baseline). vre_multiplier and class_overrides
+    change the derating (sensitivities).
 
     Returns {'metrics': full panel with intermediate columns, 'summary': irm_summary rows}.
     """
-    lf = cfg["load_factor"]["baseline"] if lf is None else lf
-    _check_lf(lf)
     panel = assemble_panel(tidy, cfg)
-    metrics = compute_erosion(compute_metrics(panel, cfg, lf, vre_multiplier), cfg)
+    metrics = compute_erosion(compute_metrics(panel, cfg, lf, vre_multiplier, class_overrides), cfg)
     return {"metrics": metrics, "summary": irm_summary(metrics, cfg)}

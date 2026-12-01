@@ -169,23 +169,38 @@ def _dc_rows():
     return df
 
 
-def test_scale_regional_dc_2035(cfg):
+def _derived(new, region, scenario, variable, year):
+    m = ((new["region"] == region) & (new["scenario"] == scenario) & (new["variable"] == variable)
+         & (new["year"] == year))
+    assert m.sum() == 1, new[m]
+    return new[m].iloc[0]
+
+
+def test_scale_regional_dc_2035_and_scenarios(cfg):
     new = scale_regional_dc(_dc_rows(), cfg)
     assert list(new.columns) == TIDY_COLUMNS + OPTIONAL_COLUMNS
-    assert len(new) == 1                                     # US consumption only
-    r = new.iloc[0]
-    assert (r["region"], r["year"], r["scenario"], r["variable"]) == ("US", 2035, "Base", "dc_consumption")
-    assert r["value"] == pytest.approx(300 * 1200 / 900)    # regional 2030 * World Base 2035/2030
-    assert r["exploratory"] and not r["interpolated"]
-    assert r["source"] == cfg["dc_2035_scaling"]["source"]
+    assert new["derived_from_world_ratio"].all() and not new["interpolated"].any()
+    assert set(new["source"]) == {cfg["dc_2035_scaling"]["source"]}
+    # step 1: US Base 2035 = 300 * 1200/900 (CN Base already has 2035; no World capacity ratio)
+    r = _derived(new, "US", "Base", "dc_consumption", 2035)
+    assert r["value"] == pytest.approx(400.0) and r["exploratory"]
+    # step 2: Lift-Off = Base * World Lift-Off / World Base, per year
+    r = _derived(new, "US", "Lift-Off", "dc_consumption", 2030)
+    assert r["value"] == pytest.approx(300 * 1000 / 900) and not r["exploratory"]
+    r = _derived(new, "US", "Lift-Off", "dc_consumption", 2035)
+    assert r["value"] == pytest.approx(400 * 1500 / 1200) and r["exploratory"]   # from the step-1 row
+    assert _derived(new, "CN", "Lift-Off", "dc_consumption", 2030)["value"] == pytest.approx(150 * 1000 / 900)
+    assert _derived(new, "CN", "Lift-Off", "dc_consumption", 2035)["value"] == pytest.approx(175 * 1500 / 1200)
+    assert len(new) == 5
+    assert not (new["variable"] == "dc_capacity").any()   # no World capacity rows -> skipped
 
 
-def test_scale_uses_each_scenarios_own_world_ratio(cfg):
+def test_scale_does_not_overwrite_existing_rows(cfg):
     df = _dc_rows()
-    extra = df[(df["region"] == "US") & (df["variable"] == "dc_consumption")].assign(scenario="Lift-Off")
-    new = scale_regional_dc(pd.concat([df, extra], ignore_index=True), cfg).set_index("scenario")
-    assert new.loc["Base", "value"] == pytest.approx(400.0)
-    assert new.loc["Lift-Off", "value"] == pytest.approx(450.0)  # 300 * 1500/1000
+    own = df[(df["region"] == "US") & (df["variable"] == "dc_consumption")].assign(scenario="Lift-Off", value=1.0)
+    new = scale_regional_dc(pd.concat([df, own], ignore_index=True), cfg)
+    assert _derived(new, "US", "Lift-Off", "dc_consumption", 2035)["value"] == pytest.approx(1.0 * 1500 / 1000)
+    assert not ((new["region"] == "US") & (new["scenario"] == "Lift-Off") & (new["year"] == 2030)).any()
 
 
 def test_scale_on_real_data_if_present(cfg):
@@ -195,11 +210,20 @@ def test_scale_on_real_data_if_present(cfg):
         iea = process_iea(load_iea_annex(cfg), cfg)
     except FileNotFoundError:
         pytest.skip("IEA data annex not in data/raw/iea")
-    iea["interpolated"] = False
     new = scale_regional_dc(iea, cfg)
-    assert set(new["region"]) == {"US", "Europe", "CN"} and new["exploratory"].all()
-    w = iea[(iea["region"] == "World") & (iea["scenario"] == "Base") & (iea["variable"] == "dc_capacity")]
-    ratio = w.set_index("year").loc[2035, "value"] / w.set_index("year").loc[2030, "value"]
-    us30 = iea[(iea["region"] == "US") & (iea["year"] == 2030) & (iea["variable"] == "dc_capacity")]["value"].iat[0]
-    us35 = new[(new["region"] == "US") & (new["variable"] == "dc_capacity")]["value"].iat[0]
-    assert np.isclose(us35, us30 * ratio)
+    assert set(new["region"]) == {"US", "Europe", "CN"}
+    assert set(new["scenario"]) == set(cfg["scenarios"]["iea"])
+    assert set(new.loc[new["exploratory"], "year"]) == {2035}
+    assert not new.duplicated(["region", "year", "scenario", "variable"]).any()
+
+    def world(scen, year):
+        w = iea[(iea["region"] == "World") & (iea["scenario"] == scen) & (iea["variable"] == "dc_capacity")]
+        return w.set_index("year").loc[year, "value"]
+
+    us = iea[(iea["region"] == "US") & (iea["variable"] == "dc_capacity")].set_index("year")["value"]
+    us35 = _derived(new, "US", "Base", "dc_capacity", 2035)["value"]
+    assert np.isclose(us35, us[2030] * world("Base", 2035) / world("Base", 2030))
+    lo30 = _derived(new, "US", "Lift-Off", "dc_capacity", 2030)["value"]
+    assert np.isclose(lo30, us[2030] * world("Lift-Off", 2030) / world("Base", 2030))
+    # history: World identical across scenarios -> copies of Base
+    assert np.isclose(_derived(new, "US", "Headwinds", "dc_capacity", 2024)["value"], us[2024])

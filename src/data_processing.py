@@ -18,7 +18,8 @@ TIDY_COLUMNS = ["region", "year", "scenario", "source", "variable", "value", "un
 # Optional trailing flag columns, in this order:
 #   exploratory  True for IEA '2035*' values and values derived from them
 #   interpolated True for years filled by linear interpolation (WEO 2030)
-OPTIONAL_COLUMNS = ["exploratory", "interpolated"]
+#   derived_from_world_ratio  True for regional DC rows derived from IEA World ratios
+OPTIONAL_COLUMNS = ["exploratory", "interpolated", "derived_from_world_ratio"]
 
 # Multiplicative factors to the canonical unit
 UNIT_FACTORS: dict[str, tuple[str, float]] = {
@@ -72,6 +73,7 @@ def validate_tidy(df: pd.DataFrame, cfg: dict[str, Any] | None = None) -> pd.Dat
         expected_unit = {
             v["sales"]: cfg["units"]["energy"],
             v["generation"]: cfg["units"]["energy"],
+            v["end_use_capacity"]: cfg["units"]["power"],
             v["dc_consumption"]: cfg["units"]["energy"],
             v["capacity"]: cfg["units"]["power"],
             v["dc_capacity"]: cfg["units"]["power"],
@@ -131,37 +133,80 @@ def process_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     return _to_canonical(raw, cfg)
 
 
-def scale_regional_dc(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Derive regional DC values for the target year (2035) from the anchor year (2030):
-
-        regional(target) = regional(anchor) * World(target) / World(anchor)
-
-    per IEA scenario and variable, for every (region, scenario) that has an
-    anchor value but no target value and whose World ratio is available.
-    New rows get source=cfg['dc_2035_scaling']['source'] and exploratory=True.
-    Returns only the new rows.
-    """
-    sc = cfg["dc_2035_scaling"]
-    ty, ay, world = sc["target_year"], sc["anchor_year"], sc["world_region"]
-    d = tidy[tidy["variable"].isin(sc["variables"])]
+def _world_series(d: pd.DataFrame, world: str) -> pd.Series:
     w = d[d["region"] == world].set_index(["scenario", "variable", "year"])["value"]
     if w.index.duplicated().any():
         raise ValueError(f"dc_2035_scaling: several {world} rows per (scenario, variable, year)")
+    return w
+
+
+def scale_regional_dc(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Derive regional DC rows from IEA World ratios. Returns only the new rows,
+    flagged derived_from_world_ratio=True, source cfg['dc_2035_scaling']['source'].
+
+    Step 1, time (target year 2035, exploratory=True):
+        regional_s(2035) = regional_s(2030) * World_s(2035) / World_s(2030)
+      for every (region, scenario) with a 2030 value but no 2035 value.
+    Step 2, scenarios (for each non-reference scenario s and scenario_ratio_years y):
+        regional_s(y) = regional_ref(y) * World_s(y) / World_ref(y)
+      using the step-1 rows for 2035; skipped where regional_s(y) already exists.
+      exploratory follows the source rows (True for 2035).
+    """
+    sc = cfg["dc_2035_scaling"]
+    ty, ay, world = sc["target_year"], sc["anchor_year"], sc["world_region"]
+    cols = TIDY_COLUMNS + OPTIONAL_COLUMNS
+    d = tidy[tidy["variable"].isin(sc["variables"])]
+    for c in OPTIONAL_COLUMNS:
+        if c not in d:
+            d = d.assign(**{c: False})
+    w = _world_series(d, world)
     reg = d[d["region"] != world]
-    have_target = set(map(tuple, reg.loc[reg["year"] == ty, ["region", "scenario", "variable"]].to_numpy()))
-    rows = []
+
+    def flags(exploratory: bool) -> dict[str, Any]:
+        return {"source": sc["source"], "exploratory": exploratory, "interpolated": False,
+                "derived_from_world_ratio": True}
+
+    # step 1: 2030 -> 2035 per scenario
+    have = set(map(tuple, reg[["region", "scenario", "variable", "year"]].to_numpy()))
+    step1 = []
     for _, r in reg[reg["year"] == ay].iterrows():
-        if (r["region"], r["scenario"], r["variable"]) in have_target:
+        if (r["region"], r["scenario"], r["variable"], ty) in have:
             continue
         try:
             ratio = w[(r["scenario"], r["variable"], ty)] / w[(r["scenario"], r["variable"], ay)]
         except KeyError:
-            log.warning("dc_2035_scaling: no %s %s ratio for scenario %r", world, r["variable"], r["scenario"])
+            log.warning("dc scaling: no %s %s %d/%d ratio for scenario %r", world, r["variable"], ty, ay,
+                        r["scenario"])
             continue
-        rows.append({**r.to_dict(), "year": ty, "value": r["value"] * ratio, "source": sc["source"],
-                     "exploratory": True, "interpolated": False})
-    out = pd.DataFrame(rows, columns=TIDY_COLUMNS + OPTIONAL_COLUMNS)
-    log.info("dc_2035_scaling: %d derived %d rows (exploratory)", len(out), ty)
+        step1.append({**r.to_dict(), "year": ty, "value": r["value"] * ratio, **flags(True)})
+    step1 = pd.DataFrame(step1, columns=cols)
+
+    # step 2: reference scenario -> other scenarios
+    ref = sc.get("reference_scenario")
+    step2 = []
+    if ref:
+        base = pd.concat([reg, step1], ignore_index=True)
+        base = base[(base["scenario"] == ref) & base["year"].isin(sc.get("scenario_ratio_years") or [])]
+        have = set(map(tuple, pd.concat([reg, step1])[["region", "scenario", "variable", "year"]].to_numpy()))
+        others = sorted(set(w.index.get_level_values("scenario")) - {ref})
+        for _, r in base.iterrows():
+            for s_ in others:
+                if (r["region"], s_, r["variable"], r["year"]) in have:
+                    continue
+                try:
+                    ratio = w[(s_, r["variable"], r["year"])] / w[(ref, r["variable"], r["year"])]
+                except KeyError:
+                    log.warning("dc scaling: no %s %s ratio %r/%r in %d", world, r["variable"], s_, ref, r["year"])
+                    continue
+                step2.append({**r.to_dict(), "scenario": s_, "value": r["value"] * ratio,
+                              **flags(bool(r["exploratory"]))})
+    step2 = pd.DataFrame(step2, columns=cols)
+
+    out = pd.concat([step1, step2], ignore_index=True)
+    for c in OPTIONAL_COLUMNS:
+        out[c] = out[c].astype(bool)
+    log.info("dc scaling: %d rows derived from World ratios (%d for %d, %d for non-%s scenarios)",
+             len(out), len(step1), ty, len(step2), ref)
     return out
 
 
