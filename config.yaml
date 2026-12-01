@@ -6,11 +6,15 @@
 project:
   name: dc-grid-adequacy
   question: >
-    Impact of data center expansion on grid adequacy (US, EU, China), 2021-2035.
+    Impact of data center expansion on grid adequacy (US, Europe, China), 2021-2035.
 
 seed: 42
 
-regions: [US, EU, CN]
+# Europe = the IEA "Europe" regional aggregate, NOT the EU-27: it is broader
+# (includes non-EU countries such as the UK and Norway). Confirm the exact
+# perimeter against the IEA region definitions, and make sure any European grid
+# data (capacity, sales) is collected on the same perimeter.
+regions: [US, Europe, CN]
 
 years:
   start: 2021
@@ -23,16 +27,26 @@ load_factor:
   baseline: 0.60       # system LF used for P(y) = Sales / (8.76 * LF)
   range: [0.55, 0.65]  # sensitivity band
   sensitivity_steps: 11
-  data_center: 1.0     # DC load is flat -> LF ~ 1.0 when converting DC TWh to GW
 
 dc_load:
-  # true  -> DC peak contribution (GW) = IEA installed DC capacity (dc_capacity_total, GW).
-  # false -> convert DC consumption (TWh) to GW at load_factor.data_center (LF ~ 1).
-  # NB: IEA's own DC load factor is ~49 %, so the two options differ by ~2x.
-  use_dc_capacity_gw: true
+  # DC contribution to system peak, reported as a band:
+  #   low  -> dc_peak_low_gw  = dc_consumption [TWh] / 8.76   (average load)
+  #   high -> dc_peak_high_gw = IEA installed DC capacity [GW] (full coincidence)
+  # IEA's own DC load factor is ~49 %, so high is ~2x low.
+  dc_peak_method: both          # one of: low, high, both
 
-# Firm-capacity derating applied to AEO Table 9 net summer capacity by technology
-# (tech keys = values of eia.aeo_xlsx.tables["aeotab9.xlsx"].breakdown).
+erosion:
+  # erosion(y) = [dc_peak(y) - dc_peak(base_year)] / [firm_capacity - peak_demand](margin_year) * 100
+  horizon_years: [2030, 2035]
+  # Year at which the firm-capacity buffer is measured. null -> years.base_year.
+  # AEO2026 grid data start in 2025, so with null the US buffer is missing and
+  # erosion is NaN; setting 2025 uses the first AEO year (a methodology choice).
+  margin_year: null
+
+# Firm-capacity derating applied to AEO Table 9 net summer capacity by technology,
+# for both the Power Only (EGC000:ba_*) and CHP (EGC000:ca_*) blocks.
+# firm_capacity = sum(tech_gw * factor). Tech keys = values of
+# eia.aeo_xlsx.tables["aeotab9.xlsx"].breakdown.techs.
 # TODO: PLACEHOLDER VALUES, NOT SOURCED. Replace with NERC / ISO ELCC or
 #       capacity-accreditation values and cite them in DATA_SOURCES.md before
 #       any result is reported.
@@ -48,10 +62,13 @@ capacity_derating:
     hydrogen: 0.90            # TODO placeholder
     fuel_cells: 0.90          # TODO placeholder
     renewables: 0.25          # TODO placeholder (wind/solar/hydro mix; split if possible)
+  # Max allowed |sum of tech nameplate - total capacity| (GW), checked in loader and model.
+  sum_tolerance_gw: 0.5
 
 scenarios:
   iea: [Base, Lift-Off, High Efficiency, Headwinds]
-  eia: [Reference]     # TODO: map to the exact AEO scenario id once the API facets are confirmed
+  # AEO case labels (eia.aeo_xlsx.cases[].label); the grid side of the model is run for each.
+  eia: [Counterfactual Baseline (formerly Reference), High Economic Growth, Low Economic Growth]
   default: Base
 
 # Canonical variable names used in the tidy table (column `variable`)
@@ -59,6 +76,14 @@ variables:
   sales: sales                    # TWh
   capacity: capacity              # GW
   dc_consumption: dc_consumption  # TWh
+  dc_capacity: dc_capacity        # GW (IEA installed DC capacity)
+  # Loader variable -> canonical variable (renamed in processing). Capacity by
+  # technology stays as capacity_<block>_<tech>_gw.
+  from_loaders:
+    total_sales_twh: sales
+    total_capacity_gw: capacity
+    dc_consumption_total: dc_consumption
+    dc_capacity_total: dc_capacity
 
 units:
   energy: TWh
@@ -96,27 +121,57 @@ eia:
   # Rows are matched EXACTLY on the column-A key. Years sit in header_row from
   # col C onward; the last column (avg annual change / CAGR) is dropped.
   aeo_xlsx:
-    sheet: cb2026.d021826b
     header_row: 10          # 1-based Excel row
     region: US
+    # One entry per AEO case. Files for a case live in raw_eia/<dir>/ with the
+    # same names (aeotab9.xlsx, ...). `scenario_key` must equal the Scenario id
+    # written in the workbook (cell D4); `sheet: null` -> the workbook's only sheet.
+    # Optional cases whose files are absent are skipped with a warning.
+    cases:
+      - label: Counterfactual Baseline (formerly Reference)
+        scenario_key: cb2026
+        dir: .
+        sheet: cb2026.d021826b
+        required: true
+      - label: High Economic Growth
+        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
+        dir: high_economic_growth
+        sheet: null
+        required: false
+      - label: Low Economic Growth
+        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
+        dir: low_economic_growth
+        sheet: null
+        required: false
     tables:
       aeotab9.xlsx:
         rows:
           "EGC000:ga_TotalElectric": {variable: total_capacity_gw, raw_unit: GW, unit: GW}
           "EGC000:ba_Total": {variable: power_only_capacity_gw, raw_unit: GW, unit: GW}
-        # Electric power sector, Power Only block (excludes CHP, EGC000:ca_*).
-        # Emitted as capacity_<tech>_gw for the derating step.
+          "EGC000:ca_Total": {variable: chp_capacity_gw, raw_unit: GW, unit: GW}
+        # Electric power sector capacity by technology, emitted as
+        # capacity_<block>_<tech>_gw for the derating step. Row key =
+        # <key_prefix><block code>_<suffix>; suffixes absent from a block are skipped.
         breakdown:
-          "EGC000:ba_CoalSteam": coal
-          "EGC000:ba_OtherFossilSt": fossil_steam
-          "EGC000:ba_CombinedCycle": combined_cycle
-          "EGC000:ba_CombustionTur": combustion_turbine
-          "EGC000:ba_NuclearPower": nuclear
-          "EGC000:ba_PumpedStorage": pumped_storage
-          "EGC000:ba_DiurnalStorage": diurnal_storage
-          "EGC000:ba_HydrogenTurbine": hydrogen
-          "EGC000:ba_FuelCells": fuel_cells
-          "EGC000:ba_RenewableSour": renewables
+          key_prefix: "EGC000:"
+          blocks:
+            ba: power_only
+            ca: chp
+          techs:
+            CoalSteam: coal
+            OtherFossilSt: fossil_steam
+            CombinedCycle: combined_cycle
+            CombustionTur: combustion_turbine
+            NuclearPower: nuclear
+            PumpedStorage: pumped_storage
+            DiurnalStorage: diurnal_storage
+            HydrogenTurbine: hydrogen
+            FuelCells: fuel_cells
+            RenewableSour: renewables
+        # Block totals must add up to the sector total (tolerance: capacity_derating.sum_tolerance_gw)
+        total_check:
+          total: "EGC000:ga_TotalElectric"
+          parts: ["EGC000:ba_Total", "EGC000:ca_Total"]
       aeotab8.xlsx:
         rows:
           "ESD000:ia_Total": {variable: total_sales_twh, raw_unit: billion kWh, unit: TWh}
@@ -136,7 +191,7 @@ iea:
   # IEA region label -> tidy region code (others are dropped)
   regions:
     United States: US
-    Europe: EU            # NB: IEA "Europe", not EU-27
+    Europe: Europe        # IEA aggregate, not EU-27 (see note on `regions`)
     China: CN
   segments:
     Total: total
@@ -166,6 +221,7 @@ paths:
   tidy_table: data/processed/tidy.parquet
   figures: outputs/figures
   tables: outputs/tables
+  irm_summary: outputs/tables/irm_summary.csv
   cache: outputs/cache
   log_file: outputs/run.log
   run_metadata: outputs/run_metadata.json

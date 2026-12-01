@@ -15,6 +15,8 @@ from src.utils import get_logger, resolve_path
 log = get_logger("processing")
 
 TIDY_COLUMNS = ["region", "year", "scenario", "source", "variable", "value", "unit"]
+# Optional trailing column: True for IEA '2035*' (exploratory) values.
+OPTIONAL_COLUMNS = ["exploratory"]
 
 # Multiplicative factors to the canonical unit
 UNIT_FACTORS: dict[str, tuple[str, float]] = {
@@ -24,6 +26,8 @@ UNIT_FACTORS: dict[str, tuple[str, float]] = {
     "billion kWh": ("TWh", 1.0),   # EIA AEO convention
     "GW": ("GW", 1.0),
     "MW": ("GW", 1e-3),
+    "%": ("%", 1.0),           # IEA DC load factor
+    "ratio": ("ratio", 1.0),   # IEA PUE
 }
 
 
@@ -47,8 +51,9 @@ def validate_tidy(df: pd.DataFrame, cfg: dict[str, Any] | None = None) -> pd.Dat
     """
     errors: list[str] = []
 
-    if list(df.columns) != TIDY_COLUMNS:
-        raise ValueError(f"Columns must be {TIDY_COLUMNS}, got {list(df.columns)}")
+    cols = list(df.columns)
+    if cols != TIDY_COLUMNS and cols != TIDY_COLUMNS + OPTIONAL_COLUMNS:
+        raise ValueError(f"Columns must be {TIDY_COLUMNS} (+ optional {OPTIONAL_COLUMNS}), got {cols}")
 
     if df[TIDY_COLUMNS].isna().any().any():
         errors.append("null values present")
@@ -65,6 +70,7 @@ def validate_tidy(df: pd.DataFrame, cfg: dict[str, Any] | None = None) -> pd.Dat
             v["sales"]: cfg["units"]["energy"],
             v["dc_consumption"]: cfg["units"]["energy"],
             v["capacity"]: cfg["units"]["power"],
+            v["dc_capacity"]: cfg["units"]["power"],
         }
         for var, unit in expected_unit.items():
             bad = df[(df["variable"] == var) & (df["unit"] != unit)]
@@ -86,39 +92,41 @@ def load_tidy(path) -> pd.DataFrame:
     df = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
     df["year"] = df["year"].astype("int64")
     df["value"] = df["value"].astype(float)
+    if "exploratory" in df:
+        df["exploratory"] = df["exploratory"].astype(bool)
+        return df[TIDY_COLUMNS + OPTIONAL_COLUMNS]
     return df[TIDY_COLUMNS]
 
 
-def process_eia(raw: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame:
-    """Turn cached EIA AEO responses into tidy rows (region='US').
+def _to_canonical(df: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Rename loader variables to canonical names (cfg['variables']['from_loaders'])."""
+    out = df.copy()
+    out["variable"] = out["variable"].replace(cfg["variables"]["from_loaders"])
+    return out
 
-    TODO:
-      - Table 9 -> `capacity` (GW), Table 8 -> `sales` (billion kWh -> TWh),
-        Table 5 -> `dc_consumption` (commercial computing / DC series, TWh).
-      - Keep AEO vintage in `source` (e.g. 'EIA_AEO2025') so backtests can filter.
-      - Map the AEO scenario id to the names in cfg['scenarios']['eia'].
+
+def process_eia(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Loader output (`load_eia_aeo`) -> tidy rows with canonical names:
+    total_sales_twh -> sales, total_capacity_gw -> capacity. Capacity by
+    technology (capacity_<block>_<tech>_gw) and other rows pass through.
     """
-    raise NotImplementedError("process_eia: TODO")
+    return _to_canonical(raw, cfg)
 
 
 def process_iea(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Turn the IEA 'Energy and AI' CSV into tidy rows (regions EU, CN).
-
-    TODO:
-      - Inspect column layout of the downloaded file and document it in DATA_SOURCES.md.
-      - Map IEA region labels to 'EU' / 'CN', scenarios to cfg['scenarios']['iea'].
-      - Keep only cfg['years']['iea_years'].
+    """Loader output (`load_iea_annex`) -> tidy rows with canonical names:
+    dc_consumption_total -> dc_consumption, dc_capacity_total -> dc_capacity.
+    World and regional rows, and the `exploratory` flag, are kept.
     """
-    raise NotImplementedError("process_iea: TODO")
+    return _to_canonical(raw, cfg)
 
 
 def build_tidy_table(raw: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame:
-    """Concatenate EIA + IEA tidy frames, harmonise units, validate, write to paths.tidy_table.
-
-    TODO: wire up once process_eia / process_iea are implemented.
-    """
-    frames = [process_eia(raw.get("eia", {}), cfg), process_iea(raw.get("iea"), cfg)]
-    tidy = harmonise_units(pd.concat(frames, ignore_index=True))[TIDY_COLUMNS]
+    """Concatenate EIA + IEA tidy frames, harmonise units, validate, write to paths.tidy_table."""
+    frames = [process_eia(raw["eia"], cfg), process_iea(raw["iea"], cfg)]
+    tidy = harmonise_units(pd.concat(frames, ignore_index=True))[TIDY_COLUMNS + OPTIONAL_COLUMNS]
+    tidy["year"] = tidy["year"].astype("int64")
+    tidy["exploratory"] = tidy["exploratory"].astype(bool)
     validate_tidy(tidy, cfg)
     out = resolve_path(cfg["paths"]["tidy_table"])
     out.parent.mkdir(parents=True, exist_ok=True)

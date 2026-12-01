@@ -5,6 +5,7 @@ Everything in here except this README and the `.gitkeep` files is gitignored. Ra
 ## `eia/`: AEO tables (.xlsx), manual download
 Save `aeotab5.xlsx`, `aeotab8.xlsx` and `aeotab9.xlsx` (AEO2026 tables 5, 8, 9) here unmodified.
 Row keys and the sheet name are set in `config.yaml` under `eia.aeo_xlsx`.
+AEO side cases (High / Low Economic Growth): same three files in `eia/high_economic_growth/` and `eia/low_economic_growth/`, then set each case's `scenario_key` in `config.yaml` (`eia.aeo_xlsx.cases`) to the Scenario id in cell D4.
 
 ### API (backtest vintages, not wired in yet)
 1. Get a free API key at https://www.eia.gov/opendata/.

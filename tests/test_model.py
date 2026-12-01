@@ -1,4 +1,9 @@
-"""Unit tests for src/model.py: known inputs -> known outputs."""
+"""Unit tests for src/model.py: known inputs -> known outputs.
+
+Table-level tests use tests/fixtures/dummy_tidy.csv (see its README for the
+hand-computed expected values) and their own derating factors.
+"""
+import copy
 import math
 
 import numpy as np
@@ -10,11 +15,37 @@ from src.data_processing import load_tidy
 from src.utils import PROJECT_ROOT, load_config
 
 FIXTURE = PROJECT_ROOT / "tests" / "fixtures" / "dummy_tidy.csv"
+TEST_FACTORS = {"coal": 0.8, "renewables": 0.2, "combined_cycle": 1.0}
 
 
 @pytest.fixture(scope="module")
-def cfg():
+def base_cfg():
     return load_config()
+
+
+@pytest.fixture
+def cfg(base_cfg):
+    c = copy.deepcopy(base_cfg)
+    c["regions"] = ["DUMMY_A", "DUMMY_B"]
+    c["load_factor"]["baseline"] = 0.6
+    c["capacity_derating"]["factors"] = dict(TEST_FACTORS)
+    c["years"]["base_year"] = 2023
+    c["erosion"] = {"horizon_years": [2030, 2035], "margin_year": None}
+    c["dc_load"]["dc_peak_method"] = "both"
+    return c
+
+
+@pytest.fixture
+def tidy():
+    return load_tidy(FIXTURE)
+
+
+def _row(df, region, year, **keys):
+    m = (df["region"] == region) & (df["year"] == year)
+    for k, v in keys.items():
+        m &= df[k] == v
+    assert m.sum() == 1, df[m]
+    return df[m].iloc[0]
 
 
 # --- scalar formulas -------------------------------------------------------
@@ -58,70 +89,172 @@ def test_dc_share():
         model.dc_share_pct(1, 0)
 
 
-def test_margin_erosion_known_values():
-    # ΔDC = 87.6 TWh at LF=1 -> 10 GW; ΔC = 40 GW -> 25 %
-    # P0 = 1000 / 5.256 ; buffer0 = 250 - P0
-    res = model.margin_erosion(
-        dc_twh_start=50, dc_twh_end=137.6,
-        capacity_gw_start=250, capacity_gw_end=290,
-        sales_twh_start=1000, lf_system=0.6, lf_dc=1.0,
-    )
-    p0 = 1000 / 5.256
-    assert res["dc_delta_gw"] == pytest.approx(10.0)
-    assert res["capacity_delta_gw"] == pytest.approx(40.0)
-    assert res["erosion_of_additions_pct"] == pytest.approx(25.0)
-    assert res["buffer_start_gw"] == pytest.approx(250 - p0)
-    assert res["erosion_of_buffer_pct"] == pytest.approx(10.0 / (250 - p0) * 100)
+def test_dc_peak_low_is_average_load():
+    assert model.dc_peak_low_gw(8.76) == pytest.approx(1.0)
+    assert model.dc_peak_low_gw(426.0) == pytest.approx(426.0 / 8.76)
 
 
-def test_margin_erosion_no_capacity_additions_is_nan():
-    res = model.margin_erosion(10, 53.8, 110, 110, 500, 0.6)
-    assert math.isnan(res["erosion_of_additions_pct"])
-    assert res["dc_delta_gw"] == pytest.approx(5.0)
+# --- erosion formula -------------------------------------------------------
+
+def test_erosion_known_values():
+    # ΔDC peak = 10 - 5 = 5 GW; buffer F - P = 150 - 100 = 50 GW -> 10 %
+    assert model.erosion_pct(5, 10, 150, 100) == pytest.approx(10.0)
+    # DC peak growth larger than the buffer -> > 100 %
+    assert model.erosion_pct(0, 75, 150, 100) == pytest.approx(150.0)
+    # DC peak falls -> negative erosion (buffer recovered)
+    assert model.erosion_pct(10, 5, 150, 100) == pytest.approx(-10.0)
 
 
-def test_margin_erosion_negative_buffer_is_nan():
-    # capacity below peak in base year -> no buffer to erode
-    res = model.margin_erosion(0, 8.76, 50, 60, 1000, 0.6)
-    assert res["buffer_start_gw"] < 0
-    assert math.isnan(res["erosion_of_buffer_pct"])
+@pytest.mark.parametrize("firm,peak", [(100, 100), (80, 100)])
+def test_erosion_nonpositive_buffer_is_nan(firm, peak):
+    assert math.isnan(model.erosion_pct(5, 10, firm, peak))
+
+
+def test_erosion_nan_input_is_nan():
+    assert math.isnan(model.erosion_pct(np.nan, 10, 150, 100))
+
+
+def test_erosion_vectorised():
+    out = model.erosion_pct(np.array([5, 5, 5]), np.array([10, 15, 10]), np.array([150, 150, 90]), 100)
+    np.testing.assert_allclose(out, [10.0, 20.0, np.nan])
+
+
+# --- derating --------------------------------------------------------------
+
+def test_firm_capacity_is_weighted_sum_over_both_blocks():
+    wide = pd.DataFrame({
+        "capacity_power_only_coal_gw": [150.0],
+        "capacity_power_only_renewables_gw": [100.0],
+        "capacity_chp_coal_gw": [10.0],          # same tech, other block -> same factor
+        "capacity_chp_combined_cycle_gw": [10.0],
+        "sales": [525.6],                         # non-capacity columns ignored
+    })
+    firm = model.firm_capacity_gw(wide, TEST_FACTORS)
+    assert firm.iloc[0] == pytest.approx(150 * 0.8 + 100 * 0.2 + 10 * 0.8 + 10 * 1.0)
+    assert model.nameplate_from_techs_gw(wide, TEST_FACTORS).iloc[0] == pytest.approx(270.0)
+
+
+def test_firm_capacity_all_nan_row_is_nan():
+    wide = pd.DataFrame({"capacity_power_only_coal_gw": [np.nan, 10.0]})
+    firm = model.firm_capacity_gw(wide, TEST_FACTORS)
+    assert math.isnan(firm.iloc[0]) and firm.iloc[1] == pytest.approx(8.0)
+
+
+def test_unknown_technology_raises():
+    wide = pd.DataFrame({"capacity_power_only_geothermal_gw": [1.0]})
+    with pytest.raises(KeyError, match="geothermal"):
+        model.firm_capacity_gw(wide, TEST_FACTORS)
+
+
+def test_tech_match_prefers_longest_key():
+    cols = model.tech_columns(["capacity_power_only_fossil_steam_gw"], {"steam": 0.1, "fossil_steam": 0.9})
+    assert cols == {"capacity_power_only_fossil_steam_gw": "fossil_steam"}
+
+
+def test_tech_sum_must_match_total_capacity(tidy, cfg):
+    bad = tidy.copy()
+    m = (bad["region"] == "DUMMY_A") & (bad["year"] == 2030) & (bad["variable"] == "capacity")
+    bad.loc[m, "value"] += 1.0  # > 0.5 GW tolerance
+    with pytest.raises(ValueError, match="by technology"):
+        model.run_model(bad, cfg)
+    ok = tidy.copy()
+    ok.loc[m, "value"] += 0.4  # within tolerance
+    model.run_model(ok, cfg)
 
 
 # --- table-level runners ---------------------------------------------------
 
-def test_run_model_on_fixture(cfg):
-    res = model.run_model(load_tidy(FIXTURE), cfg)
-    m = res["metrics"].set_index(["region", "year"])
+def test_run_model_irm_and_share_on_fixture(tidy, cfg):
+    s = model.run_model(tidy, cfg)["summary"]
+    assert list(s.columns) == model.SUMMARY_COLUMNS
+    a23 = _row(s, "DUMMY_A", 2023)
+    assert a23.irm_nameplate == pytest.approx(160.0)
+    assert a23.irm_derated == pytest.approx(50.0)
+    assert a23.dc_share == pytest.approx(43.8 / 525.6 * 100)
+    a30 = _row(s, "DUMMY_A", 2030)
+    assert a30.irm_nameplate == pytest.approx((280 - 110) / 110 * 100)
+    assert a30.irm_derated == pytest.approx((148 - 110) / 110 * 100)
+    b23 = _row(s, "DUMMY_B", 2023)
+    assert b23.irm_nameplate == pytest.approx(0.0)
+    assert b23.irm_derated == pytest.approx(-20.0)
 
-    # DUMMY_A 2023: IRM = 250 * 5.256 / 1000 - 1 = 31.4 %
-    assert m.loc[("DUMMY_A", 2023), "irm_pct"] == pytest.approx(31.4)
-    assert m.loc[("DUMMY_A", 2023), "dc_share_pct"] == pytest.approx(5.0)
-    # DUMMY_A 2035: IRM = 290 * 5.256 / 1200 - 1 = 27.02 %
-    assert m.loc[("DUMMY_A", 2035), "irm_pct"] == pytest.approx(27.02)
-    assert (m["load_factor"] == cfg["load_factor"]["baseline"]).all()
 
-    e = res["erosion"].set_index("region")
-    assert e.loc["DUMMY_A", "erosion_of_additions_pct"] == pytest.approx(25.0)
-    assert math.isnan(e.loc["DUMMY_B", "erosion_of_additions_pct"])
+def test_run_model_erosion_on_fixture(tidy, cfg):
+    s = model.run_model(tidy, cfg)["summary"]
+    assert _row(s, "DUMMY_A", 2030).erosion_low == pytest.approx(10.0)
+    assert _row(s, "DUMMY_A", 2030).erosion_high == pytest.approx(20.0)
+    assert _row(s, "DUMMY_A", 2035).erosion_low == pytest.approx(20.0)
+    assert _row(s, "DUMMY_A", 2035).erosion_high == pytest.approx(40.0)
+    # base year is not a horizon year
+    assert math.isnan(_row(s, "DUMMY_A", 2023).erosion_low)
+    # DUMMY_B: negative derated buffer -> NaN
+    assert math.isnan(_row(s, "DUMMY_B", 2030).erosion_low)
+    assert math.isnan(_row(s, "DUMMY_B", 2030).erosion_high)
 
 
-def test_run_model_lf_override(cfg):
-    tidy = load_tidy(FIXTURE)
-    lo = model.run_model(tidy, cfg, lf=0.55)["metrics"]["irm_pct"]
-    hi = model.run_model(tidy, cfg, lf=0.65)["metrics"]["irm_pct"]
+def test_margin_year_override(tidy, cfg):
+    cfg["erosion"]["margin_year"] = 2030  # buffer = 148 - 110 = 38 GW
+    s = model.run_model(tidy, cfg)["summary"]
+    assert _row(s, "DUMMY_A", 2030).erosion_low == pytest.approx(5 / 38 * 100)
+
+
+def test_missing_base_year_gives_nan_erosion(tidy, cfg):
+    s = model.run_model(tidy[tidy["year"] != 2023], cfg)["summary"]
+    assert s["erosion_low"].isna().all() and s["erosion_high"].isna().all()
+
+
+@pytest.mark.parametrize("method,low_nan,high_nan", [("low", False, True), ("high", True, False), ("both", False, False)])
+def test_dc_peak_method(tidy, cfg, method, low_nan, high_nan):
+    cfg["dc_load"]["dc_peak_method"] = method
+    r = _row(model.run_model(tidy, cfg)["summary"], "DUMMY_A", 2030)
+    assert math.isnan(r.erosion_low) == low_nan
+    assert math.isnan(r.erosion_high) == high_nan
+
+
+def test_invalid_dc_peak_method(tidy, cfg):
+    cfg["dc_load"]["dc_peak_method"] = "max"
+    with pytest.raises(ValueError, match="dc_peak_method"):
+        model.run_model(tidy, cfg)
+
+
+def test_grid_cases_paired_with_dc_scenarios(tidy, cfg):
+    a = tidy[tidy["region"] == "DUMMY_A"]
+    grid = a["variable"].isin(["sales", "capacity"]) | a["variable"].str.startswith("capacity_")
+    g = a[grid]
+    two_cases = pd.concat([
+        g.assign(scenario="Case 1"),
+        g.assign(scenario="Case 2"),
+        a[~grid],  # DC rows stay under scenario 'Base'
+    ], ignore_index=True)
+    s = model.run_model(two_cases, cfg)["summary"]
+    assert set(s["scenario"]) == {"Base"}
+    assert set(s["grid_case"]) == {"Case 1", "Case 2"}
+    assert not s.duplicated(["region", "year", "scenario", "grid_case"]).any()
+    for case in ("Case 1", "Case 2"):
+        assert _row(s, "DUMMY_A", 2030, grid_case=case).erosion_low == pytest.approx(10.0)
+
+
+def test_region_without_grid_data_has_nan_metrics(tidy, cfg):
+    dc_only = tidy[tidy["variable"].isin(["dc_consumption", "dc_capacity"])]
+    s = model.run_model(dc_only, cfg)["summary"]
+    assert set(s["grid_case"]) == {model.NO_CASE}
+    assert s[["irm_nameplate", "irm_derated", "dc_share", "erosion_low"]].isna().all().all()
+
+
+def test_summary_keeps_only_config_regions(tidy, cfg):
+    cfg["regions"] = ["DUMMY_A"]
+    res = model.run_model(tidy, cfg)
+    assert set(res["summary"]["region"]) == {"DUMMY_A"}
+    assert {"DUMMY_A", "DUMMY_B"} <= set(res["metrics"]["region"])
+
+
+def test_run_model_lf_override(tidy, cfg):
+    lo = model.run_model(tidy, cfg, lf=0.55)["summary"]["irm_nameplate"]
+    hi = model.run_model(tidy, cfg, lf=0.65)["summary"]["irm_nameplate"]
     assert (hi > lo).all()
 
 
-def test_to_wide_rejects_duplicate_sources(cfg):
-    tidy = load_tidy(FIXTURE)
+def test_duplicate_sources_rejected(tidy, cfg):
     dup = tidy.iloc[[0]].assign(source="OTHER")
     with pytest.raises(ValueError, match="Duplicate"):
-        model.to_wide(pd.concat([tidy, dup]), cfg)
-
-
-def test_missing_variable_gives_nan(cfg):
-    tidy = load_tidy(FIXTURE)
-    tidy = tidy[tidy["variable"] != "dc_consumption"]
-    res = model.run_model(tidy, cfg)
-    assert res["metrics"]["dc_share_pct"].isna().all()
-    assert res["erosion"].empty
+        model.run_model(pd.concat([tidy, dup]), cfg)

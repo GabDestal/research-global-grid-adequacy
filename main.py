@@ -60,10 +60,12 @@ def stage_model(ctx):
     out_dir = resolve_path(cfg["paths"]["tables"])
     out_dir.mkdir(parents=True, exist_ok=True)
     res["metrics"].to_csv(out_dir / "model_metrics.csv", index=False)
-    res["erosion"].to_csv(out_dir / "margin_erosion.csv", index=False)
+    summary_path = resolve_path(cfg["paths"]["irm_summary"])
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    res["summary"].to_csv(summary_path, index=False)
     ctx["model"] = res
-    ctx["log"].info("model: %d metric rows, %d erosion rows -> %s",
-                    len(res["metrics"]), len(res["erosion"]), out_dir)
+    ctx["log"].info("model: %d metric rows, %d summary rows -> %s",
+                    len(res["metrics"]), len(res["summary"]), summary_path)
 
 
 def stage_uncertainty(ctx):
