@@ -6,6 +6,10 @@ and copies them into `outputs/run_metadata.json`.
 
 | File (under `data/raw/`) | Source | URL | Retrieved | Licence | Units (raw → tidy) | Notes |
 |---|---|---|---|---|---|---|
+| `eia/aeotab9.xlsx` | EIA AEO2026, Table 9 (Electricity generating capacity), sheet `cb2026.d021826b` | https://www.eia.gov/outlooks/aeo/ (table browser, _TODO: confirm exact URL_) | 2026-12-01 | US Gov public domain (verify EIA terms of use) | GW (net summer) → GW | Rows `EGC000:ga_TotalElectric` → `total_capacity_gw`; `EGC000:ba_*` (Power Only, excl. CHP) → `capacity_<tech>_gw`. Workbook scenario is `cb2026` = **Counterfactual Baseline** |
+| `eia/aeotab8.xlsx` | EIA AEO2026, Table 8 (Electricity supply, disposition, prices) | as above | 2026-12-01 | as above | billion kWh → TWh (×1) | Row `ESD000:ia_Total` (sales to ultimate customers) → `total_sales_twh` |
+| `eia/aeotab5.xlsx` | EIA AEO2026, Table 5 (Commercial sector key indicators and consumption) | as above | 2026-12-01 | as above | quad Btu → TWh (×293.07) | Row `CKI000:ga_DataCtrServ` (electricity, data center servers) → `dc_servers`. Not `oa_DataCtrServ`, which includes generation losses |
+| `iea/Data_annex_Energy_and_AI.xlsx` | IEA, *Energy and AI* (2025), data annex | https://www.iea.org/reports/energy-and-ai (_TODO: confirm_) | 2026-12-01 | _TODO: check IEA terms_ | GW, TWh, PUE (ratio), load factor (%) | `World Data`: 4 scenarios, 2020/2023/2024 history + 2030, `2035*` (exploratory). `Regional Data`: Base case only, 2020/2023/2024/2030; US, Europe, China kept |
 | `eia/aeo{release}_capacity.json` | EIA Annual Energy Outlook, Table 9 (Electricity generating capacity) | https://www.eia.gov/opendata/ (API v2, `aeo` route) | _TODO_ | US Gov public domain (verify EIA terms of use) | GW → GW | One file per AEO release |
 | `eia/aeo{release}_sales.json` | EIA AEO, Table 8 (Electricity supply, disposition, prices) | as above | _TODO_ | as above | billion kWh → TWh | Sales to ultimate customers |
 | `eia/aeo{release}_commercial_dc.json` | EIA AEO, Table 5 (Commercial sector energy consumption) | as above | _TODO_ | as above | _TODO_ → TWh | DC / computing series: confirm the exact series id |
