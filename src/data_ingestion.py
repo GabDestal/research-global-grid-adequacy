@@ -122,8 +122,16 @@ def _require(path: Path) -> Path:
     return path
 
 
-def _read_sheet(path: Path, sheet: str) -> pd.DataFrame:
-    """Whole sheet as an object frame, no header inference (0-based row/col positions)."""
+def _read_sheet(path: Path, sheet: str | None) -> pd.DataFrame:
+    """Whole sheet as an object frame, no header inference (0-based row/col positions).
+
+    `sheet=None` reads the workbook's only sheet (raises if there are several).
+    """
+    if sheet is None:
+        names = pd.ExcelFile(_require(path)).sheet_names
+        if len(names) != 1:
+            raise ValueError(f"{path.name}: sheet not set in config and workbook has sheets {names}")
+        sheet = names[0]
     return pd.read_excel(_require(path), sheet_name=sheet, header=None, dtype=object)
 
 
@@ -217,58 +225,119 @@ def _aeo_to_tidy(values: pd.Series, *, region, scenario, source, variable, unit)
     })
 
 
-def load_eia_aeo(cfg: dict[str, Any]) -> pd.DataFrame:
-    """Load the AEO .xlsx tables listed in cfg['eia']['aeo_xlsx'] into tidy rows.
+def check_capacity_totals(table: pd.DataFrame, tspec: dict[str, Any], tol: float, where: str) -> None:
+    """Raise if block totals do not add up to the sector total, or a block's tech
+    rows do not add up to its block total (|diff| > tol GW in any year)."""
+    chk = tspec.get("total_check")
+    if chk:
+        total = select_aeo_rows(table, [chk["total"]]).iloc[0]
+        parts = select_aeo_rows(table, chk["parts"]).sum()
+        diff = (parts - total).abs()
+        if (diff > tol).any():
+            raise ValueError(
+                f"{where}: {' + '.join(chk['parts'])} != {chk['total']} "
+                f"(max |diff| {diff.max():.3f} GW in {int(diff.idxmax())}, tol {tol})"
+            )
+    bd = tspec.get("breakdown")
+    if bd:
+        for code, block in bd["blocks"].items():
+            total_key = f"{bd['key_prefix']}{code}_Total"
+            if total_key not in table.index:
+                continue
+            keys = [k for k in _breakdown_keys(bd, code) if k in table.index]
+            diff = (select_aeo_rows(table, keys).sum() - table.loc[total_key]).abs()
+            if (diff > tol).any():
+                raise ValueError(
+                    f"{where}: {block} tech rows do not sum to {total_key} "
+                    f"(max |diff| {diff.max():.3f} GW, tol {tol}); a technology row is missing from config"
+                )
 
-    `scenario` is the scenario name written in the workbook (not assumed), and
-    `source` is 'EIA_AEO<year>' from the workbook's Report cell.
+
+def _breakdown_keys(bd: dict[str, Any], code: str) -> dict[str, str]:
+    """{row key: tech} for one block code (e.g. 'ba')."""
+    return {f"{bd['key_prefix']}{code}_{suffix}": tech for suffix, tech in bd["techs"].items()}
+
+
+def load_aeo_case(case: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame | None:
+    """Load one AEO case (all tables) into tidy rows. Returns None if an optional
+    case's files are absent.
+
+    `scenario` is the case label from config; the workbook's own Scenario id must
+    match `case['scenario_key']`. `source` is 'EIA_AEO<year>' from the Report cell.
     """
     spec = cfg["eia"]["aeo_xlsx"]
-    raw_dir = resolve_path(cfg["paths"]["raw_eia"])
-    frames: list[pd.DataFrame] = []
-    seen_meta: set[tuple[str, str]] = set()
+    case_dir = resolve_path(cfg["paths"]["raw_eia"]) / case["dir"]
+    files = list(spec["tables"])
+    missing = [f for f in files if not (case_dir / f).exists()]
+    if missing:
+        if case.get("required", False):
+            raise FileNotFoundError(f"AEO case {case['label']!r}: missing {missing} in {case_dir}")
+        log.warning("AEO case %r skipped: files not found in %s", case["label"], case_dir)
+        return None
 
+    tol = cfg["capacity_derating"]["sum_tolerance_gw"]
+    frames: list[pd.DataFrame] = []
+    releases: set[str] = set()
     for filename, tspec in spec["tables"].items():
-        raw = _read_sheet(raw_dir / filename, spec["sheet"])
+        where = f"{case['dir']}/{filename}"
+        raw = _read_sheet(case_dir / filename, case.get("sheet"))
         meta = aeo_metadata(raw, spec["header_row"])
+        found_key = meta.get("Scenario")
+        if case.get("scenario_key") is None:
+            raise ValueError(
+                f"AEO case {case['label']!r}: set scenario_key in config (workbook {where} says {found_key!r})"
+            )
+        if found_key != case["scenario_key"]:
+            raise ValueError(
+                f"{where}: workbook scenario {found_key!r} != config scenario_key {case['scenario_key']!r} "
+                f"for case {case['label']!r}"
+            )
         report = meta.get("Report", "")
         release = report.rsplit(" ", 1)[-1]
         if not release.isdigit():
-            raise ValueError(f"{filename}: cannot read AEO release year from Report cell {report!r}")
-        scenario = meta.get("Scenario name") or meta.get("Scenario")
-        if not scenario:
-            raise ValueError(f"{filename}: no Scenario cell above header row")
-        seen_meta.add((release, scenario))
-        source = f"EIA_AEO{release}"
+            raise ValueError(f"{where}: cannot read AEO release year from Report cell {report!r}")
+        releases.add(release)
 
         table = parse_aeo_sheet(raw, spec["header_row"])
-        common = dict(region=spec["region"], scenario=scenario, source=source)
+        check_capacity_totals(table, tspec, tol, where)
+        common = dict(region=spec["region"], scenario=case["label"], source=f"EIA_AEO{release}")
 
         rows = tspec.get("rows", {})
         for key, r in select_aeo_rows(table, list(rows)).iterrows():
             vals = convert_units(r, rows[key]["raw_unit"], rows[key]["unit"], cfg)
             frames.append(_aeo_to_tidy(vals, variable=rows[key]["variable"], unit=rows[key]["unit"], **common))
 
-        breakdown = tspec.get("breakdown", {})
-        if breakdown:
-            prefix = list(breakdown)[0].split("_", 1)[0] + "_"
-            unmapped = [k for k in table.index if k.startswith(prefix) and not k.endswith("_Total")
-                        and k not in breakdown]
-            if unmapped:
-                log.warning("%s: %s rows not in breakdown config: %s", filename, prefix, unmapped)
-            for key, r in select_aeo_rows(table, list(breakdown)).iterrows():
-                frames.append(_aeo_to_tidy(r, variable=f"capacity_{breakdown[key]}_gw", unit="GW", **common))
+        bd = tspec.get("breakdown")
+        if bd:
+            for code, block in bd["blocks"].items():
+                keys = _breakdown_keys(bd, code)
+                present = [k for k in keys if k in table.index]
+                block_prefix = f"{bd['key_prefix']}{code}_"
+                unmapped = [k for k in table.index if k.startswith(block_prefix)
+                            and not k.endswith("_Total") and k not in keys]
+                if unmapped:
+                    log.warning("%s: %s rows not in breakdown config: %s", where, block, unmapped)
+                if not present:
+                    raise KeyError(f"{where}: no {block} technology rows found ({block_prefix}*)")
+                for key, r in select_aeo_rows(table, present).iterrows():
+                    frames.append(_aeo_to_tidy(r, variable=f"capacity_{block}_{keys[key]}_gw", unit="GW", **common))
 
-        log.info("loaded %s (%s, scenario=%r, datekey=%s)", filename, source, scenario, meta.get("Datekey"))
+        log.info("loaded %s (AEO%s, case=%r, scenario=%s %r)", where, release, case["label"],
+                 found_key, meta.get("Scenario name"))
 
-    if len(seen_meta) > 1:
-        raise ValueError(f"AEO files come from different releases/scenarios: {sorted(seen_meta)}")
-    expected = cfg["scenarios"]["eia"]
-    for _, scenario in seen_meta:
-        if scenario not in expected:
-            log.warning("AEO scenario %r is not in config scenarios.eia %s", scenario, expected)
-
+    if len(releases) > 1:
+        raise ValueError(f"AEO case {case['label']!r}: files from different releases {sorted(releases)}")
     return pd.concat(frames, ignore_index=True)[LOADER_COLUMNS]
+
+
+def load_eia_aeo(cfg: dict[str, Any]) -> pd.DataFrame:
+    """Load every configured AEO case (cfg['eia']['aeo_xlsx']['cases']) into tidy rows."""
+    frames = [f for case in cfg["eia"]["aeo_xlsx"]["cases"] if (f := load_aeo_case(case, cfg)) is not None]
+    out = pd.concat(frames, ignore_index=True)
+    unknown = set(out["scenario"]) - set(cfg["scenarios"]["eia"])
+    if unknown:
+        log.warning("AEO case labels %s are not in config scenarios.eia", sorted(unknown))
+    return out
 
 
 # --- IEA Energy and AI data annex -----------------------------------------

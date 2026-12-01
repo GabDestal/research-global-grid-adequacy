@@ -4,13 +4,17 @@ Synthetic sheets mimic the AEO .xlsx layout, so these run without the raw data.
 Tests marked `needs_raw` also check the real downloaded files and are skipped
 when data/raw/ is empty (the raw files are gitignored).
 """
+import copy
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from src.data_ingestion import (
     LOADER_COLUMNS,
+    _read_sheet,
     aeo_metadata,
+    check_capacity_totals,
     convert_units,
     load_eia_aeo,
     load_iea_annex,
@@ -151,36 +155,124 @@ def test_metadata_reads_scenario_from_sheet():
     assert meta["Scenario name"] == "Counterfactual Baseline"
 
 
-def test_load_eia_aeo_end_to_end_on_synthetic_workbooks(tmp_path, cfg):
+def _capacity_rows(ba_total=250.0, ca_total=10.0, ga_total=260.0):
+    """Synthetic Table 9 rows: ba = coal 150 + renewables 100, ca = combined cycle 10."""
+    return [
+        ("EGC000:ba_CoalSteam", "Coal", [150.0, 150.0, 150.0, "1%"]),
+        ("EGC000:ba_RenewableSour", "Renewables", [ba_total - 150.0] * 3 + ["1%"]),
+        ("EGC000:ba_Total", "Total", [ba_total] * 3 + ["1%"]),
+        ("EGC000:ca_CombinedCycle", "Combined Cycle", [ca_total] * 3 + ["1%"]),
+        ("EGC000:ca_Total", "Total", [ca_total] * 3 + ["1%"]),
+        ("EGC000:ga_TotalElectric", "Total Electric", [ga_total] * 3 + ["1%"]),
+    ]
+
+
+def _write_case(directory, cfg, capacity_rows=None, sheet="cb2026.d021826b"):
+    directory.mkdir(parents=True, exist_ok=True)
     sheets = {
-        "aeotab9.xlsx": [
-            ("EGC000:ga_TotalElectric", "Total", [100.0, 110.0, 120.0, "1%"]),
-            ("EGC000:ba_Total", "Total", [90.0, 100.0, 110.0, "1%"]),
-            *[(k, t, [9.0, 10.0, 11.0, "1%"])
-              for k, t in cfg["eia"]["aeo_xlsx"]["tables"]["aeotab9.xlsx"]["breakdown"].items()],
-        ],
+        "aeotab9.xlsx": capacity_rows or _capacity_rows(),
         "aeotab8.xlsx": [("ESD000:ia_Total", "Total", [4000.0, 4100.0, 4200.0, "1%"])],
         "aeotab5.xlsx": DC_ROWS,
     }
-    sheet = cfg["eia"]["aeo_xlsx"]["sheet"]
     for name, rows in sheets.items():
-        _aeo_sheet(rows).to_excel(tmp_path / name, sheet_name=sheet, header=False, index=False)
-    local = {**cfg, "paths": {**cfg["paths"], "raw_eia": str(tmp_path)}}
+        _aeo_sheet(rows).to_excel(directory / name, sheet_name=sheet, header=False, index=False)
 
-    df = load_eia_aeo(local)
+
+def _local_cfg(cfg, tmp_path, cases):
+    c = copy.deepcopy(cfg)
+    c["paths"]["raw_eia"] = str(tmp_path)
+    c["eia"]["aeo_xlsx"]["cases"] = cases
+    return c
+
+
+CB_CASE = {"label": "Counterfactual Baseline (formerly Reference)", "scenario_key": "cb2026",
+           "dir": ".", "sheet": "cb2026.d021826b", "required": True}
+
+
+def test_load_eia_aeo_end_to_end_on_synthetic_workbooks(tmp_path, cfg):
+    _write_case(tmp_path, cfg)
+    df = load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
 
     assert list(df.columns) == LOADER_COLUMNS
     assert set(df["source"]) == {"EIA_AEO2026"}
-    assert set(df["scenario"]) == {"Counterfactual Baseline"}
+    assert set(df["scenario"]) == {"Counterfactual Baseline (formerly Reference)"}
     assert set(df["region"]) == {"US"}
     assert not df["exploratory"].any()
     dc = df[df["variable"] == "dc_servers"].set_index("year")
     assert (dc["unit"] == "TWh").all()
     np.testing.assert_allclose(dc["value"], [29.307, 58.614, 87.921])  # 0.1/0.2/0.3 quad
-    sales = df[df["variable"] == "total_sales_twh"]
-    assert sales["value"].tolist() == [4000.0, 4100.0, 4200.0]
+    assert df[df["variable"] == "total_sales_twh"]["value"].tolist() == [4000.0, 4100.0, 4200.0]
     assert (df[df["variable"] == "total_capacity_gw"]["unit"] == "GW").all()
-    assert {"capacity_coal_gw", "capacity_renewables_gw"} <= set(df["variable"])
+    # both blocks emitted, same tech mapping
+    assert {"capacity_power_only_coal_gw", "capacity_power_only_renewables_gw",
+            "capacity_chp_combined_cycle_gw", "chp_capacity_gw"} <= set(df["variable"])
+
+
+def test_block_totals_must_sum_to_sector_total(tmp_path, cfg):
+    _write_case(tmp_path, cfg, _capacity_rows(ga_total=261.0))  # 250 + 10 != 261
+    with pytest.raises(ValueError, match="ba_Total.*ca_Total.*ga_TotalElectric"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
+
+
+def test_block_total_within_tolerance_passes(tmp_path, cfg):
+    _write_case(tmp_path, cfg, _capacity_rows(ga_total=260.4))  # |diff| 0.4 <= 0.5
+    load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
+
+
+def test_tech_rows_must_sum_to_block_total(cfg):
+    rows = _capacity_rows()
+    rows[0] = ("EGC000:ba_CoalSteam", "Coal", [149.0, 150.0, 150.0, "1%"])  # 1 GW short in 2025
+    t = parse_aeo_sheet(_aeo_sheet(rows), HEADER_ROW)
+    tspec = cfg["eia"]["aeo_xlsx"]["tables"]["aeotab9.xlsx"]
+    with pytest.raises(ValueError, match="power_only tech rows"):
+        check_capacity_totals(t, tspec, 0.5, "test")
+
+
+def test_optional_case_skipped_when_files_absent(tmp_path, cfg):
+    _write_case(tmp_path, cfg)
+    side = {"label": "High Economic Growth", "scenario_key": "hm2026", "dir": "high", "sheet": None,
+            "required": False}
+    df = load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE, side]))
+    assert set(df["scenario"]) == {CB_CASE["label"]}
+
+
+def test_required_case_missing_raises(tmp_path, cfg):
+    with pytest.raises(FileNotFoundError, match="missing"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
+
+
+def test_side_case_loaded_from_its_own_dir_and_only_sheet(tmp_path, cfg):
+    _write_case(tmp_path, cfg)
+    # side case workbook: different sheet name, scenario key read from the sheet itself
+    _write_case(tmp_path / "high", cfg, sheet="whatever.d000000a")
+    side = {"label": "High Economic Growth", "scenario_key": "cb2026", "dir": "high", "sheet": None,
+            "required": False}
+    df = load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE, side]))
+    assert set(df["scenario"]) == {CB_CASE["label"], "High Economic Growth"}
+    assert not df.duplicated(["region", "year", "scenario", "source", "variable"]).any()
+
+
+def test_scenario_key_mismatch_raises(tmp_path, cfg):
+    _write_case(tmp_path, cfg)
+    wrong = {**CB_CASE, "scenario_key": "ref2026"}
+    with pytest.raises(ValueError, match="'cb2026' != config scenario_key 'ref2026'"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [wrong]))
+
+
+def test_scenario_key_not_set_raises(tmp_path, cfg):
+    _write_case(tmp_path, cfg)
+    with pytest.raises(ValueError, match="set scenario_key"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [{**CB_CASE, "scenario_key": None}]))
+
+
+def test_read_sheet_none_requires_single_sheet(tmp_path):
+    path = tmp_path / "two.xlsx"
+    with pd.ExcelWriter(path) as xw:
+        pd.DataFrame([[1]]).to_excel(xw, sheet_name="a", header=False, index=False)
+        pd.DataFrame([[2]]).to_excel(xw, sheet_name="b", header=False, index=False)
+    with pytest.raises(ValueError, match="sheets"):
+        _read_sheet(path, None)
+    assert _read_sheet(path, "b").iat[0, 0] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -188,14 +280,26 @@ def test_load_eia_aeo_end_to_end_on_synthetic_workbooks(tmp_path, cfg):
 # ---------------------------------------------------------------------------
 
 def test_derating_factors_cover_breakdown_techs(cfg):
-    techs = set(cfg["eia"]["aeo_xlsx"]["tables"]["aeotab9.xlsx"]["breakdown"].values())
+    techs = set(cfg["eia"]["aeo_xlsx"]["tables"]["aeotab9.xlsx"]["breakdown"]["techs"].values())
     factors = cfg["capacity_derating"]["factors"]
     assert set(factors) == techs
     assert all(0 < f <= 1 for f in factors.values())
 
 
-def test_dc_capacity_switch_present(cfg):
-    assert isinstance(cfg["dc_load"]["use_dc_capacity_gw"], bool)
+def test_dc_peak_method_valid(cfg):
+    assert cfg["dc_load"]["dc_peak_method"] in ("low", "high", "both")
+    assert "use_dc_capacity_gw" not in cfg["dc_load"]
+
+
+def test_eia_case_labels_listed_in_scenarios(cfg):
+    labels = [c["label"] for c in cfg["eia"]["aeo_xlsx"]["cases"]]
+    assert labels == cfg["scenarios"]["eia"]
+    assert labels[0] == "Counterfactual Baseline (formerly Reference)"
+
+
+def test_europe_not_eu(cfg):
+    assert "Europe" in cfg["regions"] and "EU" not in cfg["regions"]
+    assert cfg["iea"]["regions"]["Europe"] == "Europe"
 
 
 # ---------------------------------------------------------------------------
@@ -220,13 +324,20 @@ needs_iea = pytest.mark.skipif(
 @needs_aeo
 def test_real_aeo_values(cfg):
     df = load_eia_aeo(cfg)
+    df = df[df["scenario"] == cfg["eia"]["aeo_xlsx"]["cases"][0]["label"]]
     v = df.pivot_table(index="variable", columns="year", values="value")
     assert v.columns.min() == 2025 and v.columns.max() == 2050
     assert v.loc["total_capacity_gw", 2025] == pytest.approx(1247.5956, rel=1e-6)
     assert v.loc["total_sales_twh", 2025] == pytest.approx(4069.2781, rel=1e-6)
     assert v.loc["dc_servers", 2025] == pytest.approx(0.3576915264 * 293.07, rel=1e-6)
-    techs = [c for c in v.index if c.startswith("capacity_")]
-    np.testing.assert_allclose(v.loc[techs].sum(), v.loc["power_only_capacity_gw"], rtol=1e-5)
+    # derating inputs: ba_Total + ca_Total == ga_TotalElectric, and each block's techs sum to its total
+    tol = cfg["capacity_derating"]["sum_tolerance_gw"]
+    total = v.loc["power_only_capacity_gw"] + v.loc["chp_capacity_gw"]
+    assert ((total - v.loc["total_capacity_gw"]).abs() <= tol).all()
+    for block, block_total in (("power_only", "power_only_capacity_gw"), ("chp", "chp_capacity_gw")):
+        techs = [c for c in v.index if c.startswith(f"capacity_{block}_")]
+        assert techs
+        assert ((v.loc[techs].sum() - v.loc[block_total]).abs() <= tol).all()
 
 
 @needs_iea
@@ -247,11 +358,11 @@ def test_real_iea_values(cfg):
     assert val("World", "Base", "dc_consumption_it_hyperscale", 2024).value == 146  # IT sub-block
     assert val("World", "Base", "dc_consumption_hyperscale", 2024).value == 166
     assert val("US", "Base", "dc_consumption_total", 2024).value == 183
-    assert val("EU", "Base", "dc_load_factor_total", 2030).value == 48
+    assert val("Europe", "Base", "dc_load_factor_total", 2030).value == 48
     assert val("CN", "Base", "dc_capacity_it_total", 2030).value == 49
 
     reg = df[df.region != "World"]
-    assert set(reg.region) == {"US", "EU", "CN"}
+    assert set(reg.region) == {"US", "Europe", "CN"}
     assert set(reg.scenario) == {"Base"}
     assert set(reg.year) == {2020, 2023, 2024, 2030}
     assert set(df[df.exploratory].year) == {2035}

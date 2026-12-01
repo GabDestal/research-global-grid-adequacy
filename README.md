@@ -1,6 +1,6 @@
 # dc-grid-adequacy
 
-**Impact of Data Center Expansion on Grid Adequacy (US, EU, China), 2021–2035**
+**Impact of Data Center Expansion on Grid Adequacy (US, Europe, China), 2021–2035**
 
 Research & Emerging Topics in Data Science Project. Role: Climate Data Scientist.
 Deliverable: an automated, reproducible and modular pipeline.
@@ -9,15 +9,16 @@ Deliverable: an automated, reproducible and modular pipeline.
 
 ## Research question
 
-How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2023 and 2035 in the US, the EU and China, and how sensitive is that answer to the load factor and DC growth assumptions?
+How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2023 and 2035 in the US, Europe and China, and how sensitive is that answer to the load factor and DC growth assumptions?
 
 ### Metrics
 | Metric | Formula |
 |---|---|
 | Peak demand | P(y) [GW] = Sales(y) [TWh] / (8.76 × LF), LF baseline 0.60 |
-| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100 |
+| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × factor_tech |
 | DC load share | DC_TWh(y) / Sales(y) × 100 |
-| Margin erosion | DC ΔTWh 2023→2035 converted to GW at LF ≈ 1.0 (flat load), compared with capacity additions ΔGW and with the 2023 buffer C − P |
+| DC peak band | low = DC TWh / 8.76 (average load); high = IEA installed DC GW (full coincidence) |
+| Margin erosion | E(y) % = (DCpeak(y) − DCpeak(2023)) / (F − P)(2023) × 100 for y = 2030, 2035, low and high band |
 
 ## Setup
 
@@ -79,8 +80,8 @@ tests/               unit tests and dummy fixtures
 
 ## Outputs
 
-- `outputs/tables/model_metrics.csv`: P, IRM and DC share per region, scenario and year
-- `outputs/tables/margin_erosion.csv`: erosion of capacity additions and of the base-year buffer
+- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case), irm_nameplate, irm_derated, dc_share, erosion_low, erosion_high (all %)
+- `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, ...)
 - `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
 - `outputs/run.log`: run log
 - `outputs/run_metadata.json`: config snapshot, git hash, timestamp, data retrieval dates
@@ -88,8 +89,8 @@ tests/               unit tests and dummy fixtures
 ## Limitations (to be expanded)
 
 - A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
-- IRM counts nameplate capacity. It ignores capacity accreditation (ELCC) of variable renewables, transmission limits and imports.
-- EU and China are treated as single copper-plate regions.
+- Derated IRM uses one placeholder factor per technology (config `capacity_derating`, TODO: source them). Transmission limits and imports are ignored.
+- Europe (the IEA aggregate, broader than the EU-27) and China are treated as single copper-plate regions.
 - IEA data covers only 2023, 2024, 2030 and 2035, so the years in between are interpolated.
 - DC consumption in EIA Table 5 is a proxy and needs to be checked against how the AEO defines it.
 - Scenario values are projections, not forecasts. The backtest measures past AEO bias, which may not carry over to DC demand.

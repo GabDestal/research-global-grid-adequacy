@@ -2,12 +2,16 @@
 
 Formulas
 --------
-Peak demand        P(y) [GW]  = Sales(y) [TWh] / (8.76 * LF)
-Reserve margin     IRM(y) [%] = (C(y) - P(y)) / P(y) * 100
-DC load share      DC(y)  [%] = DC_TWh(y) / Sales(y) * 100
-Margin erosion     share of new capacity (and of the base-year IRM buffer)
-                   absorbed by DC demand growth between base and horizon year,
-                   with DC ΔTWh -> ΔGW at LF_dc ~ 1.0 (flat load).
+Peak demand          P(y) [GW]   = Sales(y) [TWh] / (8.76 * LF)
+Firm capacity        F(y) [GW]   = sum_tech C_tech(y) * derating_factor(tech)
+                                   (Power Only + CHP blocks of AEO Table 9)
+Reserve margin       IRM_nameplate(y) [%] = (C(y) - P(y)) / P(y) * 100
+                     IRM_derated(y)   [%] = (F(y) - P(y)) / P(y) * 100
+DC load share        DC(y) [%]   = DC_TWh(y) / Sales(y) * 100
+DC peak band         low  = DC_TWh / 8.76            (average load)
+                     high = IEA installed DC GW      (full coincidence)
+Margin erosion       E(y) [%]    = (DCpeak(y) - DCpeak(y0)) / (F(m) - P(m)) * 100
+                     y0 = base year, m = margin year (defaults to y0); NaN if F(m) <= P(m).
 
 8.76 = 8760 h / 1000, i.e. converts TWh/yr to average GW.
 All scalar functions also accept numpy arrays / pandas Series (vectorised).
@@ -40,7 +44,7 @@ def peak_demand_gw(sales_twh, lf):
 
 
 def reserve_margin_pct(capacity_gw, peak_gw):
-    """IRM(y) = (C - P) / P * 100  [%]."""
+    """IRM(y) = (C - P) / P * 100  [%]. Works for nameplate or firm capacity."""
     peak = np.asarray(peak_gw, dtype=float)
     if np.any(peak <= 0):
         raise ValueError("Peak demand must be strictly positive")
@@ -55,122 +59,200 @@ def dc_share_pct(dc_twh, sales_twh):
     return dc_twh / sales_twh * 100.0
 
 
-def margin_erosion(
-    dc_twh_start: float,
-    dc_twh_end: float,
-    capacity_gw_start: float,
-    capacity_gw_end: float,
-    sales_twh_start: float,
-    lf_system: float,
-    lf_dc: float = 1.0,
-) -> dict[str, float]:
-    """How much of the adequacy buffer DC growth consumes between two years.
+def dc_peak_low_gw(dc_twh):
+    """Lower bound of the DC peak contribution: average load, DC_TWh / 8.76 [GW]."""
+    return twh_to_gw(dc_twh, 1.0)
 
-    Returns
-    -------
-    dict with
-      dc_delta_gw              DC ΔTWh converted to GW at `lf_dc`
-      capacity_delta_gw        C_end - C_start
-      buffer_start_gw          C_start - P_start (headroom in the base year)
-      erosion_of_additions_pct dc_delta_gw / capacity_delta_gw * 100
-                               (>100 % => DC growth alone outpaces all new capacity;
-                               NaN if capacity_delta_gw == 0)
-      erosion_of_buffer_pct    dc_delta_gw / buffer_start_gw * 100
-                               (NaN if buffer_start_gw <= 0)
+
+def erosion_pct(dc_peak_start_gw, dc_peak_end_gw, firm_capacity_gw_, peak_demand_gw_):
+    """Share of the firm-capacity buffer (F - P at the margin year) used by DC peak growth [%].
+
+    NaN where the buffer is <= 0 (no headroom to erode) or an input is NaN.
     """
-    dc_delta_gw = float(twh_to_gw(dc_twh_end - dc_twh_start, lf_dc))
-    capacity_delta_gw = float(capacity_gw_end - capacity_gw_start)
-    peak_start = float(peak_demand_gw(sales_twh_start, lf_system))
-    buffer_start_gw = float(capacity_gw_start - peak_start)
+    buffer = np.asarray(firm_capacity_gw_, dtype=float) - np.asarray(peak_demand_gw_, dtype=float)
+    delta = np.asarray(dc_peak_end_gw, dtype=float) - np.asarray(dc_peak_start_gw, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(buffer > 0, delta / np.where(buffer > 0, buffer, np.nan) * 100.0, np.nan)
+    return out if out.ndim else float(out)
 
-    of_additions = dc_delta_gw / capacity_delta_gw * 100.0 if capacity_delta_gw != 0 else np.nan
-    of_buffer = dc_delta_gw / buffer_start_gw * 100.0 if buffer_start_gw > 0 else np.nan
 
-    return {
-        "dc_delta_gw": dc_delta_gw,
-        "capacity_delta_gw": capacity_delta_gw,
-        "buffer_start_gw": buffer_start_gw,
-        "erosion_of_additions_pct": float(of_additions),
-        "erosion_of_buffer_pct": float(of_buffer),
-    }
+# ---------------------------------------------------------------------------
+# Derating
+# ---------------------------------------------------------------------------
+
+def tech_columns(columns, factors: dict[str, float]) -> dict[str, str]:
+    """Map capacity_<block>_<tech>_gw columns to their tech key in `factors`.
+
+    Raises if a capacity_*_gw column has no matching tech (no silent factor of 1).
+    """
+    out = {}
+    for col in columns:
+        if not (isinstance(col, str) and col.startswith("capacity_") and col.endswith("_gw")):
+            continue
+        matches = [t for t in factors if col.endswith(f"_{t}_gw")]
+        if not matches:
+            raise KeyError(f"No derating factor for capacity column {col!r}")
+        out[col] = max(matches, key=len)
+    return out
+
+
+def firm_capacity_gw(wide: pd.DataFrame, factors: dict[str, float]) -> pd.Series:
+    """F = sum(tech_gw * factor) over capacity_<block>_<tech>_gw columns.
+    NaN for rows with no technology data."""
+    cols = tech_columns(wide.columns, factors)
+    if not cols:
+        return pd.Series(np.nan, index=wide.index)
+    weighted = pd.DataFrame({c: wide[c] * factors[t] for c, t in cols.items()}, index=wide.index)
+    return weighted.sum(axis=1, min_count=1)
+
+
+def nameplate_from_techs_gw(wide: pd.DataFrame, factors: dict[str, float]) -> pd.Series:
+    """Sum of capacity_<block>_<tech>_gw columns (NaN for rows with no technology data)."""
+    cols = list(tech_columns(wide.columns, factors))
+    if not cols:
+        return pd.Series(np.nan, index=wide.index)
+    return wide[cols].sum(axis=1, min_count=1)
 
 
 # ---------------------------------------------------------------------------
 # Table-level runners (operate on the tidy long table)
 # ---------------------------------------------------------------------------
 
-KEYS = ["region", "scenario", "year"]
+KEYS = ["region", "scenario", "grid_case", "year"]
+NO_CASE = "none"  # scenario / grid_case label when a region has no DC / grid data
+
+SUMMARY_COLUMNS = [
+    "region", "year", "scenario", "grid_case",
+    "irm_nameplate", "irm_derated", "dc_share", "erosion_low", "erosion_high",
+]
 
 
-def to_wide(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Pivot the tidy table to one row per (region, scenario, year).
-
-    Columns are renamed to `sales_twh`, `capacity_gw`, `dc_twh`. If several
-    sources report the same cell, that is an error (resolve in processing).
-    """
-    v = cfg["variables"]
-    rename = {v["sales"]: "sales_twh", v["capacity"]: "capacity_gw", v["dc_consumption"]: "dc_twh"}
-    sub = tidy[tidy["variable"].isin(rename)]
-    dupes = sub.duplicated(KEYS + ["variable"], keep=False)
+def _pivot(sub: pd.DataFrame, key: str) -> pd.DataFrame:
+    idx = ["region", "scenario", "year"]
+    dupes = sub.duplicated(idx + ["variable"], keep=False)
     if dupes.any():
         raise ValueError(
             "Duplicate (region, scenario, year, variable) rows — pick one source in processing:\n"
             f"{sub[dupes]}"
         )
-    wide = sub.pivot_table(index=KEYS, columns="variable", values="value", aggfunc="first")
-    wide = wide.rename(columns=rename).reset_index()
+    wide = sub.pivot_table(index=idx, columns="variable", values="value", aggfunc="first").reset_index()
     wide.columns.name = None
-    for col in rename.values():
-        if col not in wide:
-            wide[col] = np.nan
-    return wide
+    return wide.rename(columns={"scenario": key})
 
 
-def compute_metrics(wide: pd.DataFrame, lf: float) -> pd.DataFrame:
-    """Add peak_demand_gw, irm_pct, dc_share_pct columns (NaN where inputs missing)."""
-    out = wide.copy()
+def assemble_panel(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """One row per (region, scenario, grid_case, year).
+
+    Grid variables (sales, capacity, capacity by tech) come from the grid case
+    (the AEO case for the US); DC variables (dc_consumption, dc_capacity) come
+    from the DC scenario (IEA). Every DC scenario of a region is paired with
+    every grid case of that region; a side with no data is labelled 'none'.
+    Years outside cfg['years'] start..end are dropped.
+    """
+    v = cfg["variables"]
+    is_tech = tidy["variable"].str.match(r"^capacity_.+_gw$")
+    grid = tidy[tidy["variable"].isin([v["sales"], v["capacity"]]) | is_tech]
+    dc = tidy[tidy["variable"].isin([v["dc_consumption"], v["dc_capacity"]])]
+    g = _pivot(grid, "grid_case") if len(grid) else pd.DataFrame(columns=["region", "grid_case", "year"])
+    d = _pivot(dc, "scenario") if len(dc) else pd.DataFrame(columns=["region", "scenario", "year"])
+
+    pairs = []
+    for region in sorted(set(g["region"]) | set(d["region"])):
+        cases = sorted(set(g.loc[g["region"] == region, "grid_case"])) or [NO_CASE]
+        scens = sorted(set(d.loc[d["region"] == region, "scenario"])) or [NO_CASE]
+        pairs += [(region, s, c) for s in scens for c in cases]
+    pairs = pd.DataFrame(pairs, columns=["region", "scenario", "grid_case"])
+
+    left = pairs.merge(g, on=["region", "grid_case"], how="inner")
+    right = pairs.merge(d, on=["region", "scenario"], how="inner")
+    panel = left.merge(right, on=KEYS, how="outer")
+    panel["year"] = panel["year"].astype("int64")
+    for col in (v["sales"], v["capacity"], v["dc_consumption"], v["dc_capacity"]):
+        if col not in panel:
+            panel[col] = np.nan
+    panel = panel[panel["year"].between(cfg["years"]["start"], cfg["years"]["end"])]
+    return panel.sort_values(KEYS).reset_index(drop=True)
+
+
+def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float) -> pd.DataFrame:
+    """Add peak demand, firm capacity, nameplate and derated IRM, DC share and the DC peak band."""
+    v = cfg["variables"]
+    factors = cfg["capacity_derating"]["factors"]
+    tol = cfg["capacity_derating"]["sum_tolerance_gw"]
+    method = cfg["dc_load"]["dc_peak_method"]
+    if method not in ("low", "high", "both"):
+        raise ValueError(f"dc_load.dc_peak_method must be low, high or both, got {method!r}")
+
+    out = panel.copy()
+    sales, cap = out[v["sales"]], out[v["capacity"]]
     out["load_factor"] = lf
-    out["peak_demand_gw"] = peak_demand_gw(out["sales_twh"], lf)
-    valid_peak = out["peak_demand_gw"] > 0
-    out["irm_pct"] = np.where(
-        valid_peak,
-        (out["capacity_gw"] - out["peak_demand_gw"]) / out["peak_demand_gw"].where(valid_peak) * 100.0,
-        np.nan,
-    )
-    valid_sales = out["sales_twh"] > 0
-    out["dc_share_pct"] = np.where(
-        valid_sales, out["dc_twh"] / out["sales_twh"].where(valid_sales) * 100.0, np.nan
-    )
+    out["peak_demand_gw"] = peak_demand_gw(sales, lf)
+    out["firm_capacity_gw"] = firm_capacity_gw(out, factors)
+
+    techs = nameplate_from_techs_gw(out, factors)
+    bad = (techs - cap).abs() > tol
+    if bad.any():
+        raise ValueError(
+            f"Sum of capacity by technology differs from total capacity by > {tol} GW:\n"
+            f"{out.loc[bad, KEYS].assign(tech_sum=techs[bad], capacity=cap[bad])}"
+        )
+
+    peak = out["peak_demand_gw"].where(out["peak_demand_gw"] > 0)
+    out["irm_nameplate"] = (cap - peak) / peak * 100.0
+    out["irm_derated"] = (out["firm_capacity_gw"] - peak) / peak * 100.0
+    out["dc_share"] = out[v["dc_consumption"]] / sales.where(sales > 0) * 100.0
+    out["dc_peak_low_gw"] = dc_peak_low_gw(out[v["dc_consumption"]]) if method in ("low", "both") else np.nan
+    out["dc_peak_high_gw"] = out[v["dc_capacity"]] if method in ("high", "both") else np.nan
     return out
 
 
-def compute_erosion(wide: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Margin erosion per (region, scenario) between base_year and horizon_year."""
-    y0, y1 = cfg["years"]["base_year"], cfg["years"]["horizon_year"]
-    lf_sys = cfg["load_factor"]["baseline"]
-    lf_dc = cfg["load_factor"]["data_center"]
+def compute_erosion(metrics: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Add erosion_low / erosion_high [%] on the horizon-year rows (NaN elsewhere).
 
-    rows = []
-    for (region, scenario), g in wide.groupby(["region", "scenario"]):
-        g = g.set_index("year")
-        if y0 not in g.index or y1 not in g.index:
+    E(y) = (DCpeak(y) - DCpeak(base)) / (F - P)(margin year) * 100, per
+    (region, scenario, grid_case). Missing inputs give NaN.
+    """
+    y0 = cfg["years"]["base_year"]
+    ym = cfg["erosion"].get("margin_year") or y0
+    horizons = cfg["erosion"]["horizon_years"]
+
+    out = metrics.copy()
+    out["erosion_low"] = np.nan
+    out["erosion_high"] = np.nan
+    for _, g in out.groupby(["region", "scenario", "grid_case"]):
+        by_year = g.set_index("year")
+        if y0 not in by_year.index or ym not in by_year.index:
             continue
-        a, b = g.loc[y0], g.loc[y1]
-        needed = [a["dc_twh"], b["dc_twh"], a["capacity_gw"], b["capacity_gw"], a["sales_twh"]]
-        if any(pd.isna(x) for x in needed):
-            continue
-        res = margin_erosion(
-            dc_twh_start=a["dc_twh"], dc_twh_end=b["dc_twh"],
-            capacity_gw_start=a["capacity_gw"], capacity_gw_end=b["capacity_gw"],
-            sales_twh_start=a["sales_twh"], lf_system=lf_sys, lf_dc=lf_dc,
-        )
-        rows.append({"region": region, "scenario": scenario, "base_year": y0, "horizon_year": y1, **res})
-    return pd.DataFrame(rows)
+        base, margin = by_year.loc[y0], by_year.loc[ym]
+        for y in horizons:
+            if y not in by_year.index:
+                continue
+            idx = g.index[g["year"] == y]
+            for band in ("low", "high"):
+                col = f"dc_peak_{band}_gw"
+                out.loc[idx, f"erosion_{band}"] = erosion_pct(
+                    base[col], by_year.loc[y, col], margin["firm_capacity_gw"], margin["peak_demand_gw"]
+                )
+    out["erosion_base_year"] = y0
+    out["erosion_margin_year"] = ym
+    return out
+
+
+def irm_summary(metrics: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Rows for cfg['regions'] with the reported columns (SUMMARY_COLUMNS).
+
+    Units: irm_* and dc_share and erosion_* are percentages.
+    """
+    out = metrics[metrics["region"].isin(cfg["regions"])][SUMMARY_COLUMNS]
+    return out.sort_values(["region", "scenario", "grid_case", "year"]).reset_index(drop=True)
 
 
 def run_model(tidy: pd.DataFrame, cfg: dict[str, Any], lf: float | None = None) -> dict[str, pd.DataFrame]:
-    """Full deterministic model at a single LF (defaults to config baseline)."""
+    """Full deterministic model at a single system LF (defaults to config baseline).
+
+    Returns {'metrics': full panel with intermediate columns, 'summary': irm_summary rows}.
+    """
     lf = cfg["load_factor"]["baseline"] if lf is None else lf
     _check_lf(lf)
-    wide = to_wide(tidy, cfg)
-    return {"metrics": compute_metrics(wide, lf), "erosion": compute_erosion(wide, cfg)}
+    metrics = compute_erosion(compute_metrics(assemble_panel(tidy, cfg), cfg, lf), cfg)
+    return {"metrics": metrics, "summary": irm_summary(metrics, cfg)}
