@@ -9,16 +9,16 @@ Deliverable: an automated, reproducible and modular pipeline.
 
 ## Research question
 
-How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2023 and 2035 in the US, Europe and China, and how sensitive is that answer to the load factor and DC growth assumptions?
+How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2024 and 2035 in the US, Europe and China, and how sensitive is that answer to the load factor and DC growth assumptions?
 
 ### Metrics
 | Metric | Formula |
 |---|---|
-| Peak demand | P(y) [GW] = Sales(y) [TWh] / (8.76 × LF), LF baseline 0.60 |
-| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × factor_tech |
-| DC load share | DC_TWh(y) / Sales(y) × 100 |
+| Peak demand | P(y) [GW] = D(y) [TWh] / (8.76 × LF), LF baseline 0.60; D = generation (default) or sales, config `demand_basis` |
+| Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × ELCC(class), PJM 2028/29 BRA class ratings |
+| DC load share | DC_TWh(y) / D(y) × 100 |
 | DC peak band | low = DC TWh / 8.76 (average load); high = IEA installed DC GW (full coincidence) |
-| Margin erosion | E(y) % = (DCpeak(y) − DCpeak(2023)) / (F − P)(2023) × 100 for y = 2030, 2035, low and high band |
+| Margin erosion | E(y) % = (DCpeak(y) − DCpeak(2024)) / (F − P)(m) × 100 for y = 2030, 2035, low and high band; m = 2024 (WEO grid cases), 2025 for the AEO robustness variant |
 
 ## Setup
 
@@ -80,7 +80,9 @@ tests/               unit tests and dummy fixtures
 
 ## Outputs
 
-- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case), irm_nameplate, irm_derated, dc_share, erosion_low, erosion_high (all %)
+- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), margin_year, irm_nameplate, irm_derated, dc_share, erosion_low, erosion_high (all %)
+- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 of irm_derated (all years) and erosion (2030, 2035) over LF ~ U(0.55, 0.65), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25); `share_valid` = share of draws with a positive buffer
+- `outputs/tables/derating_sensitivity.csv`: irm_summary rerun with wind/solar ELCC × 0.75, 1.0, 1.25
 - `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, ...)
 - `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
 - `outputs/run.log`: run log
@@ -89,8 +91,9 @@ tests/               unit tests and dummy fixtures
 ## Limitations (to be expanded)
 
 - A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
-- Derated IRM uses one placeholder factor per technology (config `capacity_derating`, TODO: source them). Transmission limits and imports are ignored.
+- Derated IRM applies PJM ELCC class ratings to every region (US-wide, Europe, China), although they are specific to PJM's 2028/29 risk profile. Some technologies have no PJM class and use a proxy (marked in `config.yaml`). Transmission limits and imports are ignored.
+- With the generation basis, AEO demand (ESD000:ga_TotalElectric) includes end-use-sector generation (~270 TWh) while AEO Table 9 capacity covers the electric power sector only, which biases the US AEO derated IRM down.
+- WEO 2030 is interpolated linearly between 2024 and 2035 (`interpolated` flag). Regional DC 2035 is regional 2030 scaled by the World 2035/2030 ratio (`exploratory` flag).
 - Europe (the IEA aggregate, broader than the EU-27) and China are treated as single copper-plate regions.
-- IEA data covers only 2023, 2024, 2030 and 2035, so the years in between are interpolated.
 - DC consumption in EIA Table 5 is a proxy and needs to be checked against how the AEO defines it.
 - Scenario values are projections, not forecasts. The backtest measures past AEO bias, which may not carry over to DC demand.

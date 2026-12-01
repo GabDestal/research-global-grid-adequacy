@@ -1,13 +1,101 @@
-"""Uncertainty quantification hooks.
+"""Uncertainty quantification.
 
-All parameters (LF range, number of draws, distributions, interval levels, seed)
+All parameters (LF range, number of draws, distributions, quantiles, seed)
 come from config.yaml. Every random draw uses np.random.default_rng(cfg['seed']).
 """
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pandas as pd
+
+from src import model
+
+INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "margin_year", "metric"]
+
+
+def _qname(q: float) -> str:
+    return f"p{round(q * 100):d}"
+
+
+def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Monte Carlo over system LF, DC peak and the variable-renewable derating
+    multiplier -> quantiles of irm_derated (every year) and erosion (horizon years).
+
+    Draw k (independent uniforms, cfg['monte_carlo']):
+      LF_k ~ U(lf.low, lf.high)
+      u_k  ~ U(0, 1);  DCpeak_k(y) = low(y) + u_k * (high(y) - low(y))
+             (one u per draw for every year: the DC peak sits at the same
+             position in its band at the base and horizon years)
+      m_k  ~ U(mult.low, mult.high);  F_k = F_nonVRE + m_k * F_VRE
+             (linear: no VRE class reaches the cap of 1 within the range)
+    P_k = D / (8.76 LF_k). Erosion draws with a non-positive buffer are NaN and
+    excluded from the quantiles; `share_valid` reports the fraction kept.
+    Grid and DC inputs are otherwise held at their scenario values.
+
+    Returns long rows: INTERVAL_COLUMNS + p<q> for cfg quantiles + share_valid.
+    """
+    mc = cfg["monte_carlo"]
+    n = int(mc["n_draws"])
+    rng = np.random.default_rng(cfg["seed"])
+    lf = rng.uniform(mc["load_factor"]["low"], mc["load_factor"]["high"], n)
+    u = rng.uniform(0.0, 1.0, n)
+    mult = rng.uniform(mc["renewable_derating_multiplier"]["low"], mc["renewable_derating_multiplier"]["high"], n)
+    model._check_lf(lf)
+
+    met = model.run_model(tidy, cfg)["metrics"]
+    met = met[met["region"].isin(cfg["regions"])].reset_index(drop=True)
+
+    peak = met["demand_twh"].to_numpy(float)[:, None] / (model.HOURS_PER_YEAR_THOUSANDS * lf[None, :])
+    firm = (met["firm_non_vre_gw"].to_numpy(float)[:, None]
+            + met["firm_vre_gw"].to_numpy(float)[:, None] * mult[None, :])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        irm = np.where(peak > 0, (firm - peak) / peak * 100.0, np.nan)
+    lo, hi = met["dc_peak_low_gw"].to_numpy(float), met["dc_peak_high_gw"].to_numpy(float)
+    dcp = lo[:, None] + u[None, :] * (hi - lo)[:, None]
+
+    ero = np.full_like(irm, np.nan)
+    y0 = cfg["years"]["base_year"]
+    horizons = set(cfg["erosion"]["horizon_years"])
+    for _, g in met.groupby(model.GROUP):
+        ym = int(g["margin_year"].iat[0])
+        idx = dict(zip(g["year"], g.index))
+        if y0 not in idx or ym not in idx:
+            continue
+        b, mg = idx[y0], idx[ym]
+        buffer = firm[mg] - peak[mg]
+        for y, i in idx.items():
+            if y in horizons:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    ero[i] = np.where(buffer > 0, (dcp[i] - dcp[b]) / buffer * 100.0, np.nan)
+
+    qs = mc["quantiles"]
+    rows = []
+    for metric, arr, mask in (("irm_derated", irm, np.ones(len(met), bool)),
+                              ("erosion", ero, met["year"].isin(horizons).to_numpy())):
+        for i in np.flatnonzero(mask):
+            valid = arr[i][np.isfinite(arr[i])]
+            r = met.loc[i]
+            rec = {"region": r["region"], "year": int(r["year"]), "scenario": r["scenario"],
+                   "grid_case": r["grid_case"], "margin_year": int(r["margin_year"]), "metric": metric}
+            quant = np.quantile(valid, qs) if len(valid) else [np.nan] * len(qs)
+            rec.update({_qname(q): float(v) for q, v in zip(qs, quant)})
+            rec["share_valid"] = len(valid) / n
+            rows.append(rec)
+    cols = [*INTERVAL_COLUMNS, *[_qname(q) for q in qs], "share_valid"]
+    out = pd.DataFrame(rows, columns=cols)
+    return out.sort_values(["metric", "region", "scenario", "grid_case", "year"]).reset_index(drop=True)
+
+
+def derating_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """Deterministic runs with variable-renewable ELCC classes scaled by each of
+    cfg['capacity_derating']['renewable_multipliers'] (plus 1.0 as reference).
+    Returns irm_summary rows with a leading `vre_multiplier` column."""
+    mults = sorted({1.0, *map(float, cfg["capacity_derating"]["renewable_multipliers"])})
+    frames = [model.run_model(tidy, cfg, vre_multiplier=m)["summary"].assign(vre_multiplier=m) for m in mults]
+    out = pd.concat(frames, ignore_index=True)
+    return out[["vre_multiplier", *model.SUMMARY_COLUMNS]]
 
 
 def lf_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
@@ -23,23 +111,6 @@ def lf_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     TODO: implement.
     """
     raise NotImplementedError("lf_sensitivity: TODO")
-
-
-def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Monte Carlo over system LF and DC demand growth -> predictive intervals.
-
-    For n = cfg['monte_carlo']['n_draws'] draws:
-      - LF ~ cfg['monte_carlo']['load_factor'] distribution
-      - DC growth multiplier ~ cfg['monte_carlo']['dc_growth'] (applied to DC ΔTWh
-        relative to base_year; non-DC sales held at scenario values)
-    Recompute peak, IRM, DC share and margin erosion per draw.
-    Return quantiles at cfg['monte_carlo']['interval_levels'] (+ median), not just
-    point estimates.
-
-    TODO: implement; consider correlation between LF and DC share (flat DC load
-    raises system LF as DC share grows) — document the assumption either way.
-    """
-    raise NotImplementedError("monte_carlo: TODO")
 
 
 def project_dc_cagr(history: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
@@ -83,9 +154,8 @@ def interval_coverage(predicted: pd.DataFrame, realised: pd.DataFrame, level: fl
 
 
 def run_uncertainty(tidy: pd.DataFrame, cfg: dict[str, Any]) -> dict[str, pd.DataFrame]:
-    """Entry point for the `uncertainty` stage."""
+    """Entry point for the `uncertainty` stage (lf_sensitivity / scenario_bands still TODO)."""
     return {
-        "lf_sensitivity": lf_sensitivity(tidy, cfg),
-        "monte_carlo": monte_carlo(tidy, cfg),
-        "scenario_bands": scenario_bands(tidy, cfg),
+        "erosion_intervals": monte_carlo(tidy, cfg),
+        "derating_sensitivity": derating_sensitivity(tidy, cfg),
     }

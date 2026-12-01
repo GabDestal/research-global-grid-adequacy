@@ -2,6 +2,7 @@
 
 - EIA Annual Energy Outlook tables downloaded as .xlsx into data/raw/eia/ (`load_eia_aeo`).
 - IEA "Energy and AI" data annex .xlsx, downloaded manually into data/raw/iea/ (`load_iea_annex`).
+- IEA World Energy Outlook 2025 free dataset, downloaded manually into data/raw/iea_weo/ (`load_iea_weo`).
 - EIA AEO API v2 (key from `.env`: EIA_API_KEY), cached on disk: for backtest
   vintages, not wired in yet (`ingest_eia`).
 
@@ -278,6 +279,7 @@ def load_aeo_case(case: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame | N
     tol = cfg["capacity_derating"]["sum_tolerance_gw"]
     frames: list[pd.DataFrame] = []
     releases: set[str] = set()
+    tables: dict[str, pd.DataFrame] = {}
     for filename, tspec in spec["tables"].items():
         where = f"{case['dir']}/{filename}"
         raw = _read_sheet(case_dir / filename, case.get("sheet"))
@@ -299,6 +301,7 @@ def load_aeo_case(case: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame | N
         releases.add(release)
 
         table = parse_aeo_sheet(raw, spec["header_row"])
+        tables[filename] = table
         check_capacity_totals(table, tspec, tol, where)
         common = dict(region=spec["region"], scenario=case["label"], source=f"EIA_AEO{release}")
 
@@ -327,7 +330,59 @@ def load_aeo_case(case: dict[str, Any], cfg: dict[str, Any]) -> pd.DataFrame | N
 
     if len(releases) > 1:
         raise ValueError(f"AEO case {case['label']!r}: files from different releases {sorted(releases)}")
+    for filename, tspec in spec["tables"].items():
+        if tspec.get("renewable_split"):
+            frames = apply_renewable_split(frames, tables, filename, tspec["renewable_split"], common, tol,
+                                           f"{case['dir']}/{filename}")
     return pd.concat(frames, ignore_index=True)[LOADER_COLUMNS]
+
+
+def apply_renewable_split(
+    frames: list[pd.DataFrame],
+    tables: dict[str, pd.DataFrame],
+    filename: str,
+    rs: dict[str, Any],
+    common: dict[str, Any],
+    tol: float,
+    where: str,
+) -> list[pd.DataFrame]:
+    """Replace the aggregate renewables capacity rows (Table 9) by the split by type (Table 16).
+
+    Checks, every year, |diff| <= tol GW:
+      - split rows sum to the Table 16 total (no type missing from config);
+      - split rows sum to the Table 9 rows they replace (same perimeter).
+    Emits capacity_<rs.block>_<tech>_gw and drops capacity_*_<rs.replaces.tech>_gw.
+    """
+    t16 = tables[filename]
+    keys = {f"{rs['key_prefix']}{suffix}": tech for suffix, tech in rs["techs"].items()}
+    split = select_aeo_rows(t16, list(keys))
+    unmapped = [k for k in t16.index if k.startswith(rs["key_prefix"]) and k != rs["total"] and k not in keys]
+    if unmapped:
+        log.warning("%s: renewable rows not in config: %s", where, unmapped)
+
+    rep = rs["replaces"]
+    t9 = tables[rep["table"]]
+    if list(t9.columns) != list(t16.columns):
+        raise ValueError(f"{where}: years differ from {rep['table']}")
+    split_sum = split.sum()
+    checks = {
+        rs["total"]: select_aeo_rows(t16, [rs["total"]]).iloc[0],
+        " + ".join(rep["keys"]): select_aeo_rows(t9, rep["keys"]).sum(),
+    }
+    for label, ref in checks.items():
+        diff = (split_sum - ref).abs()
+        if (diff > tol).any():
+            raise ValueError(
+                f"{where}: renewables split sums to {split_sum[diff.idxmax()]:.3f} GW, {label} = "
+                f"{ref[diff.idxmax()]:.3f} GW in {int(diff.idxmax())} (tol {tol})"
+            )
+
+    drop = rep["tech"]
+    kept = [f for f in frames
+            if not (f["variable"].iat[0].startswith("capacity_") and f["variable"].iat[0].endswith(f"_{drop}_gw"))]
+    for key, r in split.iterrows():
+        kept.append(_aeo_to_tidy(r, variable=f"capacity_{rs['block']}_{keys[key]}_gw", unit="GW", **common))
+    return kept
 
 
 def load_eia_aeo(cfg: dict[str, Any]) -> pd.DataFrame:
@@ -480,10 +535,164 @@ def load_iea_annex(cfg: dict[str, Any]) -> pd.DataFrame:
     return out
 
 
+# --- IEA World Energy Outlook free dataset ---------------------------------
+
+WEO_COLUMNS = [*LOADER_COLUMNS, "interpolated"]
+
+
+def interpolate_years(df: pd.DataFrame, targets: dict[int, tuple[int, int]]) -> pd.DataFrame:
+    """Add linearly interpolated rows for missing target years, flagged interpolated=True.
+
+    For each (region, scenario, source, variable, unit) series that has both
+    anchor years y0 and y1 but not the target t:
+        v(t) = v(y0) + (v(y1) - v(y0)) * (t - y0) / (y1 - y0)
+    Existing target-year values are kept as published. `exploratory` is True if
+    either anchor is exploratory.
+    """
+    out = df.copy()
+    if "interpolated" not in out:
+        out["interpolated"] = False
+    key = ["region", "scenario", "source", "variable", "unit"]
+    new = []
+    for t, (y0, y1) in targets.items():
+        t, y0, y1 = int(t), int(y0), int(y1)
+        if not y0 < t < y1:
+            raise ValueError(f"interpolation target {t} must lie strictly between {y0} and {y1}")
+        for k, g in out.groupby(key, sort=False):
+            by_year = g.set_index("year")
+            if t in by_year.index or y0 not in by_year.index or y1 not in by_year.index:
+                continue
+            a, b = by_year.loc[y0], by_year.loc[y1]
+            value = a["value"] + (b["value"] - a["value"]) * (t - y0) / (y1 - y0)
+            new.append({**dict(zip(key, k)), "year": t, "value": value,
+                        "exploratory": bool(a["exploratory"] or b["exploratory"]), "interpolated": True})
+    if new:
+        out = pd.concat([out, pd.DataFrame(new)], ignore_index=True)
+    out["year"] = out["year"].astype("int64")
+    out["interpolated"] = out["interpolated"].astype(bool)
+    return out[WEO_COLUMNS]
+
+
+def _weo_match(d: pd.DataFrame, match: dict[str, str]) -> pd.DataFrame:
+    m = pd.Series(True, index=d.index)
+    for col, val in match.items():
+        m &= d[col] == val
+    return d[m]
+
+
+def _weo_check_unit(rows: pd.DataFrame, raw_unit: str, what: str) -> None:
+    units = set(rows["unit"])
+    if units - {raw_unit}:
+        raise ValueError(f"WEO {what}: expected unit {raw_unit!r}, found {sorted(units)}")
+
+
+def parse_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
+    """WEO free dataset (long format) -> tidy rows: total_generation_twh,
+    total_capacity_gw and capacity_weo_<tech>_gw, for the configured regions,
+    scenarios and years, plus interpolated years. Column `interpolated` added.
+
+    Capacity products are checked against the WEO Total (within
+    total_tolerance_pct); total_capacity_gw is the sum of the mapped products
+    (so the model's tech-sum check is exact), including those reported outside Total.
+    """
+    w = cfg["iea_weo"]
+    cols = w["columns"]
+    missing = [c for c in cols.values() if c not in raw.columns]
+    if missing:
+        raise KeyError(f"WEO file: missing columns {missing} (have {list(raw.columns)})")
+    d = raw.rename(columns={v: k for k, v in cols.items()})[list(cols)].copy()
+    for c in ("scenario", "category", "product", "flow", "unit", "region"):
+        d[c] = d[c].astype(str).str.strip()
+    d["year"] = pd.to_numeric(d["year"], errors="coerce")
+    d["value"] = pd.to_numeric(d["value"], errors="coerce")
+
+    d = d[d["region"].isin(w["regions"]) & d["year"].isin(w["years"])]
+    d = d.assign(region=d["region"].map(w["regions"]))
+    scen_map = w["scenarios"]
+    hist = d[d["scenario"].isin(w.get("history_scenarios") or [])]
+    proj = d[d["scenario"].isin(scen_map)]
+    proj = proj.assign(scenario=proj["scenario"].map(scen_map))
+    d = pd.concat([proj, *[hist.assign(scenario=s) for s in scen_map.values()]], ignore_index=True)
+    if d.empty:
+        raise ValueError("WEO file: no rows for the configured regions / scenarios / years (check labels)")
+    d["year"] = d["year"].astype("int64")
+
+    key = ["region", "scenario", "year"]
+    records: list[pd.DataFrame] = []
+
+    gspec = w["generation"]
+    gen = _weo_match(d, gspec["match"])
+    if gen.empty:
+        raise ValueError(f"WEO: no generation rows for {gspec['match']}")
+    _weo_check_unit(gen, gspec["raw_unit"], "generation")
+    if gen.duplicated(key).any():
+        raise ValueError(f"WEO generation: duplicate rows for {gspec['match']}:\n{gen[gen.duplicated(key, keep=False)]}")
+    records.append(gen.assign(variable=gspec["variable"],
+                              value=convert_units(gen["value"], gspec["raw_unit"], "TWh", cfg), unit="TWh"))
+
+    cspec = w["capacity"]
+    cap = _weo_match(d, cspec["match"])
+    if cap.empty:
+        raise ValueError(f"WEO: no capacity rows for {cspec['match']}")
+    _weo_check_unit(cap, cspec["raw_unit"], "capacity")
+    total = cap[cap["product"] == cspec["total_product"]]
+    if total.empty:
+        raise ValueError(f"WEO capacity: no {cspec['total_product']!r} rows")
+    total = convert_units(total.set_index(key)["value"], cspec["raw_unit"], "GW", cfg)
+    parts = cap[cap["product"].isin(cspec["products"])].copy()
+    if parts.duplicated([*key, "product"]).any():
+        raise ValueError("WEO capacity: duplicate (region, scenario, year, product) rows")
+    parts["tech"] = parts["product"].map(cspec["products"])
+    parts["value"] = convert_units(parts["value"], cspec["raw_unit"], "GW", cfg)
+    inside = parts[~parts["product"].isin(cspec.get("outside_total") or [])].groupby(key)["value"].sum()
+    cmp = pd.concat({"total": total, "parts": inside}, axis=1)
+    diff_pct = (cmp["parts"] - cmp["total"]).abs() / cmp["total"] * 100
+    bad = diff_pct.isna() | (diff_pct > cspec["total_tolerance_pct"])
+    if bad.any():
+        raise ValueError(
+            "WEO capacity: mapped products do not add up to the Total "
+            f"(tol {cspec['total_tolerance_pct']} %); a product is missing from config:\n{cmp[bad]}"
+        )
+    records.append(parts.assign(variable="capacity_weo_" + parts["tech"] + "_gw", unit="GW"))
+    records.append(parts.groupby(key, as_index=False)["value"].sum()
+                   .assign(variable="total_capacity_gw", unit="GW"))
+
+    out = pd.concat(records, ignore_index=True)
+    if out["value"].isna().any():
+        raise ValueError(f"WEO: non-numeric values:\n{out[out['value'].isna()]}")
+    out = out.assign(source=w["source_id"], exploratory=False, interpolated=False)[WEO_COLUMNS]
+    targets = {int(t): tuple(v) for t, v in (w.get("interpolate") or {}).items()}
+    return interpolate_years(out, targets)
+
+
+def load_iea_weo(cfg: dict[str, Any]) -> pd.DataFrame | None:
+    """Read every cfg['iea_weo']['file_glob'] file in paths.raw_iea_weo and parse it.
+
+    Returns None (with a warning) when no file is present and the dataset is optional.
+    """
+    w = cfg["iea_weo"]
+    folder = resolve_path(cfg["paths"]["raw_iea_weo"])
+    files = sorted(folder.glob(w["file_glob"])) if folder.exists() else []
+    if not files:
+        if w.get("required", False):
+            raise FileNotFoundError(f"No WEO files matching {w['file_glob']!r} in {folder}")
+        log.warning("WEO dataset skipped: no %s in %s (no grid data for Europe / CN / US-2024)",
+                    w["file_glob"], folder)
+        return None
+    raw = pd.concat(
+        [pd.read_excel(f, dtype=object) if f.suffix in (".xlsx", ".xls") else pd.read_csv(f, low_memory=False)
+         for f in files],
+        ignore_index=True,
+    )
+    out = parse_weo(raw, cfg)
+    log.info("loaded WEO (%s): %d rows from %s", w["source_id"], len(out), [f.name for f in files])
+    return out
+
+
 def ingest_all(cfg: dict[str, Any], *, refresh: bool = False, offline: bool = False) -> dict[str, Any]:
     """Entry point for the `ingest` stage: tidy frames from the downloaded spreadsheets.
 
     `refresh` / `offline` only matter for the API path (`ingest_eia`, backtest
-    vintages), which is not wired in yet.
+    vintages), which is not wired in yet. `weo` is None until the WEO files are downloaded.
     """
-    return {"eia": load_eia_aeo(cfg), "iea": load_iea_annex(cfg)}
+    return {"eia": load_eia_aeo(cfg), "iea": load_iea_annex(cfg), "weo": load_iea_weo(cfg)}

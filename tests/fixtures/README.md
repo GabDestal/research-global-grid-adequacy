@@ -5,7 +5,7 @@
 never be used in an analysis or a figure.
 
 Values were picked so the expected outputs are easy to check by hand. Tests use
-LF = 0.6 (so peak = sales / 5.256) and their own derating factors,
+`demand_basis: sales` and LF = 0.6 (so peak = sales / 5.256) and their own derating factors,
 coal 0.8, renewables 0.2, combined_cycle 1.0 (not the config placeholders).
 
 `DUMMY_A`

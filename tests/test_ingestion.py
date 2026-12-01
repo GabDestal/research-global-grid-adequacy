@@ -162,17 +162,29 @@ def _capacity_rows(ba_total=250.0, ca_total=10.0, ga_total=260.0):
         ("EGC000:ba_RenewableSour", "Renewables", [ba_total - 150.0] * 3 + ["1%"]),
         ("EGC000:ba_Total", "Total", [ba_total] * 3 + ["1%"]),
         ("EGC000:ca_CombinedCycle", "Combined Cycle", [ca_total] * 3 + ["1%"]),
+        ("EGC000:ca_RenewableSour", "Renewable Sources", [0.0] * 3 + ["--"]),
         ("EGC000:ca_Total", "Total", [ca_total] * 3 + ["1%"]),
         ("EGC000:ga_TotalElectric", "Total Electric", [ga_total] * 3 + ["1%"]),
     ]
 
 
-def _write_case(directory, cfg, capacity_rows=None, sheet="cb2026.d021826b"):
+def _renewable_rows(hydro=30.0, solar=40.0, wind=30.0, total=None):
+    """Synthetic Table 16 electric power sector capacity (sums to the Table 9 renewables, 100 GW)."""
+    vals = {"ConventionalH": hydro, "Geothermal": 0.0, "MunicipalSoli": 0.0, "WoodandOtherB": 0.0,
+            "SolarPhotovol": solar, "Wind": wind, "OffshoreWind": 0.0}
+    rows = [(f"REN000:ba_{k}", k, [v] * 3 + ["1%"]) for k, v in vals.items()]
+    total = sum(vals.values()) if total is None else total
+    return rows + [("REN000:ba_Total", "Total", [total] * 3 + ["1%"])]
+
+
+def _write_case(directory, cfg, capacity_rows=None, sheet="cb2026.d021826b", renewable_rows=None):
     directory.mkdir(parents=True, exist_ok=True)
     sheets = {
         "aeotab9.xlsx": capacity_rows or _capacity_rows(),
-        "aeotab8.xlsx": [("ESD000:ia_Total", "Total", [4000.0, 4100.0, 4200.0, "1%"])],
+        "aeotab8.xlsx": [("ESD000:ia_Total", "Total", [4000.0, 4100.0, 4200.0, "1%"]),
+                         ("ESD000:ga_TotalElectric", "Total Net Generation", [4400.0, 4500.0, 4600.0, "1%"])],
         "aeotab5.xlsx": DC_ROWS,
+        "aeotab16.xlsx": renewable_rows or _renewable_rows(),
     }
     for name, rows in sheets.items():
         _aeo_sheet(rows).to_excel(directory / name, sheet_name=sheet, header=False, index=False)
@@ -202,10 +214,33 @@ def test_load_eia_aeo_end_to_end_on_synthetic_workbooks(tmp_path, cfg):
     assert (dc["unit"] == "TWh").all()
     np.testing.assert_allclose(dc["value"], [29.307, 58.614, 87.921])  # 0.1/0.2/0.3 quad
     assert df[df["variable"] == "total_sales_twh"]["value"].tolist() == [4000.0, 4100.0, 4200.0]
+    assert df[df["variable"] == "total_generation_twh"]["value"].tolist() == [4400.0, 4500.0, 4600.0]
     assert (df[df["variable"] == "total_capacity_gw"]["unit"] == "GW").all()
-    # both blocks emitted, same tech mapping
-    assert {"capacity_power_only_coal_gw", "capacity_power_only_renewables_gw",
-            "capacity_chp_combined_cycle_gw", "chp_capacity_gw"} <= set(df["variable"])
+    # both blocks emitted, same tech mapping; renewables replaced by the Table 16 split
+    assert {"capacity_power_only_coal_gw", "capacity_chp_combined_cycle_gw", "chp_capacity_gw",
+            "capacity_electric_power_hydro_gw", "capacity_electric_power_solar_gw",
+            "capacity_electric_power_onshore_wind_gw"} <= set(df["variable"])
+    assert not df["variable"].str.endswith("_renewables_gw").any()
+    caps = df[df["variable"].str.match(r"^capacity_.+_gw$") & (df["year"] == 2025)]["value"].sum()
+    assert caps == pytest.approx(260.0)  # still equals ga_TotalElectric
+
+
+def test_table16_split_sums_to_table9_renewables(tmp_path, cfg):
+    # Table 16 sum 101 GW vs Table 9 renewables 100 + 0 GW: off by 1 GW > 0.5 tol
+    _write_case(tmp_path, cfg, renewable_rows=_renewable_rows(hydro=31.0))
+    with pytest.raises(ValueError, match=r"EGC000:ba_RenewableSour \+ EGC000:ca_RenewableSour"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
+
+
+def test_table16_split_within_tolerance_passes(tmp_path, cfg):
+    _write_case(tmp_path, cfg, renewable_rows=_renewable_rows(hydro=30.4))  # 0.4 GW off
+    load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
+
+
+def test_table16_split_must_sum_to_its_own_total(tmp_path, cfg):
+    _write_case(tmp_path, cfg, renewable_rows=_renewable_rows(total=103.0))  # a type missing from config
+    with pytest.raises(ValueError, match="REN000:ba_Total"):
+        load_eia_aeo(_local_cfg(cfg, tmp_path, [CB_CASE]))
 
 
 def test_block_totals_must_sum_to_sector_total(tmp_path, cfg):
@@ -279,11 +314,23 @@ def test_read_sheet_none_requires_single_sheet(tmp_path):
 # Config consistency
 # ---------------------------------------------------------------------------
 
-def test_derating_factors_cover_breakdown_techs(cfg):
-    techs = set(cfg["eia"]["aeo_xlsx"]["tables"]["aeotab9.xlsx"]["breakdown"]["techs"].values())
-    factors = cfg["capacity_derating"]["factors"]
-    assert set(factors) == techs
-    assert all(0 < f <= 1 for f in factors.values())
+def test_derating_classes_cover_every_loader_tech(cfg):
+    tables = cfg["eia"]["aeo_xlsx"]["tables"]
+    split = tables["aeotab16.xlsx"]["renewable_split"]
+    techs = set(tables["aeotab9.xlsx"]["breakdown"]["techs"].values()) - {split["replaces"]["tech"]}
+    techs |= set(split["techs"].values()) | set(cfg["iea_weo"]["capacity"]["products"].values())
+    d = cfg["capacity_derating"]
+    assert techs <= set(d["tech_class"])
+    assert set(d["tech_class"].values()) <= set(d["classes"])
+    assert all(0 < f <= 1 for f in d["classes"].values())
+    assert set(d["variable_renewable_classes"]) <= set(d["classes"])
+
+
+def test_pjm_class_ratings(cfg):
+    c = cfg["capacity_derating"]["classes"]
+    assert c == {"nuclear": 0.96, "coal": 0.85, "gas_cc": 0.78, "gas_ct": 0.67, "onshore_wind": 0.34,
+                 "offshore_wind": 0.60, "solar": 0.10, "solar_fixed": 0.07, "hydro": 0.35,
+                 "storage_4h": 0.59, "other": 0.75}
 
 
 def test_dc_peak_method_valid(cfg):
@@ -329,15 +376,17 @@ def test_real_aeo_values(cfg):
     assert v.columns.min() == 2025 and v.columns.max() == 2050
     assert v.loc["total_capacity_gw", 2025] == pytest.approx(1247.5956, rel=1e-6)
     assert v.loc["total_sales_twh", 2025] == pytest.approx(4069.2781, rel=1e-6)
+    assert v.loc["total_generation_twh", 2025] == pytest.approx(4517.5620, rel=1e-6)
+    assert v.loc["capacity_electric_power_solar_gw", 2025] == pytest.approx(154.48204, rel=1e-6)
     assert v.loc["dc_servers", 2025] == pytest.approx(0.3576915264 * 293.07, rel=1e-6)
     # derating inputs: ba_Total + ca_Total == ga_TotalElectric, and each block's techs sum to its total
     tol = cfg["capacity_derating"]["sum_tolerance_gw"]
     total = v.loc["power_only_capacity_gw"] + v.loc["chp_capacity_gw"]
     assert ((total - v.loc["total_capacity_gw"]).abs() <= tol).all()
-    for block, block_total in (("power_only", "power_only_capacity_gw"), ("chp", "chp_capacity_gw")):
-        techs = [c for c in v.index if c.startswith(f"capacity_{block}_")]
-        assert techs
-        assert ((v.loc[techs].sum() - v.loc[block_total]).abs() <= tol).all()
+    # all technology rows (Table 9 non-renewables + Table 16 split) sum to the sector total
+    techs = [c for c in v.index if c.startswith("capacity_") and c.endswith("_gw")]
+    assert not any(c.endswith("_renewables_gw") for c in techs)
+    assert ((v.loc[techs].sum() - v.loc["total_capacity_gw"]).abs() <= tol).all()
 
 
 @needs_iea

@@ -28,9 +28,12 @@ def cfg(base_cfg):
     c = copy.deepcopy(base_cfg)
     c["regions"] = ["DUMMY_A", "DUMMY_B"]
     c["load_factor"]["baseline"] = 0.6
-    c["capacity_derating"]["factors"] = dict(TEST_FACTORS)
+    c["capacity_derating"]["classes"] = dict(TEST_FACTORS)
+    c["capacity_derating"]["tech_class"] = {t: t for t in TEST_FACTORS}
+    c["capacity_derating"]["variable_renewable_classes"] = ["renewables"]
+    c["demand_basis"] = "sales"
     c["years"]["base_year"] = 2023
-    c["erosion"] = {"horizon_years": [2030, 2035], "margin_year": None}
+    c["erosion"] = {"horizon_years": [2030, 2035], "margin_year": None, "margin_year_by_grid_source": {}}
     c["dc_load"]["dc_peak_method"] = "both"
     return c
 
@@ -258,3 +261,49 @@ def test_duplicate_sources_rejected(tidy, cfg):
     dup = tidy.iloc[[0]].assign(source="OTHER")
     with pytest.raises(ValueError, match="Duplicate"):
         model.run_model(pd.concat([tidy, dup]), cfg)
+
+
+# --- demand basis, margin year per grid source, VRE multiplier ------------
+
+def test_generation_demand_basis(tidy, cfg):
+    gen = tidy[tidy["variable"] == "sales"].assign(variable="generation", value=lambda d: d["value"] * 1.1)
+    cfg["demand_basis"] = "generation"
+    s = model.run_model(pd.concat([tidy, gen], ignore_index=True), cfg)["summary"]
+    a23 = _row(s, "DUMMY_A", 2023)
+    assert a23.irm_derated == pytest.approx((150 - 110) / 110 * 100)   # peak = 1.1 * 100 GW
+    assert a23.dc_share == pytest.approx(43.8 / (525.6 * 1.1) * 100)
+
+
+def test_missing_demand_variable_gives_nan(tidy, cfg):
+    cfg["demand_basis"] = "generation"   # fixture has sales only
+    s = model.run_model(tidy, cfg)["summary"]
+    assert s["irm_derated"].isna().all()
+
+
+def test_invalid_demand_basis(tidy, cfg):
+    cfg["demand_basis"] = "consumption"
+    with pytest.raises(ValueError, match="demand_basis"):
+        model.run_model(tidy, cfg)
+
+
+def test_margin_year_by_grid_source(tidy, cfg):
+    cfg["erosion"]["margin_year"] = 2023
+    cfg["erosion"]["margin_year_by_grid_source"] = {"DUMMY_FIXTURE": 2030}
+    s = model.run_model(tidy, cfg)["summary"]
+    r = _row(s, "DUMMY_A", 2030)
+    assert r.margin_year == 2030
+    assert r.erosion_low == pytest.approx(5 / 38 * 100)   # buffer measured in 2030
+
+
+def test_vre_multiplier_scales_only_renewables(tidy, cfg):
+    base = _row(model.run_model(tidy, cfg)["metrics"], "DUMMY_A", 2023)
+    hi = _row(model.run_model(tidy, cfg, vre_multiplier=1.25)["metrics"], "DUMMY_A", 2023)
+    assert hi.firm_capacity_gw - base.firm_capacity_gw == pytest.approx(100 * 0.2 * 0.25)
+    assert hi.firm_non_vre_gw == pytest.approx(base.firm_non_vre_gw)
+
+
+def test_tech_factors_from_classes(base_cfg):
+    f = model.tech_factors(base_cfg)
+    assert f["combined_cycle"] == 0.78 and f["pumped_storage"] == 0.59 and f["solar"] == 0.10
+    f2 = model.tech_factors(base_cfg, vre_multiplier=1.25)
+    assert f2["onshore_wind"] == pytest.approx(0.34 * 1.25) and f2["nuclear"] == 0.96

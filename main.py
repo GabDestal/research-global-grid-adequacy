@@ -69,7 +69,14 @@ def stage_model(ctx):
 
 
 def stage_uncertainty(ctx):
-    ctx["uncertainty"] = uncertainty.run_uncertainty(_tidy(ctx), ctx["cfg"])
+    cfg = ctx["cfg"]
+    res = uncertainty.run_uncertainty(_tidy(ctx), cfg)
+    for name, df in res.items():
+        path = resolve_path(cfg["paths"][name])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(path, index=False)
+        ctx["log"].info("uncertainty: %s (%d rows) -> %s", name, len(df), path)
+    ctx["uncertainty"] = res
 
 
 def stage_validate(ctx):

@@ -32,7 +32,7 @@ def backtest_errors(tidy: pd.DataFrame, realised: pd.DataFrame, cfg: dict[str, A
 
 def backtest_coverage(tidy: pd.DataFrame, realised: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     """Nominal vs empirical coverage of intervals (uses uncertainty.interval_coverage)
-    for each level in cfg['monte_carlo']['interval_levels'].
+    for each level in the central intervals implied by cfg['monte_carlo']['quantiles'].
 
     TODO: implement.
     """
