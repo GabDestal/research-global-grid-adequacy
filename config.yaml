@@ -230,13 +230,13 @@ eia:
         sheet: cb2026.d021826b
         required: true
       - label: High Economic Growth
-        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
-        dir: high_economic_growth
+        scenario_key: hm2026  # cell D4 of the workbooks in data/raw/eia/high/
+        dir: high
         sheet: null
         required: false
       - label: Low Economic Growth
-        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
-        dir: low_economic_growth
+        scenario_key: lm2026  # cell D4 of the workbooks in data/raw/eia/low/
+        dir: low
         sheet: null
         required: false
     tables:
