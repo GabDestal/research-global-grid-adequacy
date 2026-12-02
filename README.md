@@ -5,7 +5,9 @@
 Research & Emerging Topics in Data Science Project. Role: Climate Data Scientist.
 Deliverable: an automated, reproducible and modular pipeline.
 
-> Status: scaffold. `model.py` and the tidy-table checks are implemented and tested. The other stages are documented stubs.
+> Status: `ingest`, `process` and `model` are implemented and tested; `uncertainty` runs the Monte Carlo and the derating sensitivity. `validate` (AEO backtest) and `plot` are still stubs and are skipped with a warning.
+>
+> Known data gap: the WEO 2026 *Free* Dataset in `data/raw/iea_weo/` has electricity generation for the US, Europe and China but **no regional electrical capacity**, so the WEO loader stops the run. Regional capacity by technology is only in the paid WEO Extended Dataset. Until it is available, Europe and China have no grid-side metrics (see [`data/raw/README.md`](data/raw/README.md)).
 
 ## Research question
 
@@ -27,17 +29,20 @@ How much of the grid's adequacy buffer does data center (DC) demand growth use u
 python -m venv .venv            # Python 3.11+
 # Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # then set EIA_API_KEY
+cp .env.example .env            # EIA_API_KEY: only for the API path (backtest vintages, not wired in yet)
 ```
 
-Manual step: download the IEA *Energy and AI* CSV into `data/raw/iea/` (see [`data/raw/README.md`](data/raw/README.md)).
+Inputs are manually downloaded files, committed under `data/raw/` (see [`data/raw/README.md`](data/raw/README.md)):
+- `eia/`: AEO2026 tables 5, 8, 9, 16 (.xlsx), baseline in `eia/`, High / Low Economic Growth in `eia/high/` and `eia/low/`; AEO Retrospective 2025 in `eia/retrospective/`
+- `iea/`: IEA *Energy and AI* data annex (.xlsx)
+- `iea_weo/`: IEA World Energy Outlook dataset (grid side for Europe, China and the US 2024)
 
 ## Run
 
 ```bash
 python main.py --stage all                 # full pipeline
-python main.py --stage ingest --refresh    # re-fetch the EIA API, ignoring the cache
-python main.py --stage all --offline       # cached raw data only, no network
+python main.py --stage ingest --refresh    # (API path, not wired in yet) re-fetch the EIA API
+python main.py --stage all --offline       # (API path, not wired in yet) cached raw data only
 python main.py --stage model --input tests/fixtures/dummy_tidy.csv   # smoke test on dummy data
 pytest
 ```
@@ -49,13 +54,14 @@ Every parameter (LF, years, scenarios, MC draws, seed, paths) lives in [`config.
 
 ```mermaid
 flowchart LR
-    EIA[(EIA AEO API v2<br/>Tables 5, 8, 9)] -->|cached JSON| ING[ingest]
-    IEA[(IEA Energy and AI CSV<br/>manual download)] --> ING
-    ING --> PROC[process<br/>units → TWh/GW<br/>tidy long table]
+    EIA[(EIA AEO2026 .xlsx<br/>Tables 5, 8, 9, 16<br/>3 cases)] --> ING[ingest]
+    IEA[(IEA Energy and AI<br/>data annex .xlsx)] --> ING
+    WEO[(IEA WEO dataset<br/>generation + capacity)] --> ING
+    ING --> PROC[process<br/>units → TWh/GW<br/>tidy long table,<br/>regional DC 2035 scaling]
     PROC --> TIDY[(data/processed/tidy.parquet)]
     TIDY --> MOD[model<br/>P, IRM, DC share, erosion]
-    TIDY --> UNC[uncertainty<br/>LF sweep, Monte Carlo,<br/>CAGR vs official, scenario bands]
-    TIDY --> VAL[validate<br/>AEO vintage backtest,<br/>interval coverage]
+    TIDY --> UNC[uncertainty<br/>Monte Carlo, derating sensitivity<br/>TODO: LF sweep, CAGR vs official,<br/>scenario bands]
+    TIDY --> VAL[validate — TODO<br/>AEO vintage backtest,<br/>interval coverage]
     MOD --> PLOT[plot]
     UNC --> PLOT
     VAL --> PLOT
@@ -70,7 +76,7 @@ Tidy schema: `region, year, scenario, source, variable, value, unit`.
 main.py              single entry point
 config.yaml          all parameters
 src/                 data_ingestion, data_processing, model, uncertainty, validation, visualization, utils
-data/raw/{eia,iea}/  untouched inputs (gitignored)
+data/raw/{eia,iea,iea_weo}/  untouched inputs (committed as downloaded)
 data/processed/      tidy table
 data/DATA_SOURCES.md provenance of every raw file
 outputs/             figures/, tables/, run.log, run_metadata.json
