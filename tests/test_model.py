@@ -323,9 +323,33 @@ def test_calibrated_lf_reproduces_fixed_case(tidy, cfg):
     assert set(a["lf_year"]) == {2023}
     assert _row(m, "DUMMY_A", 2030).peak_demand_gw == pytest.approx(110.0)
     assert _row(model.run_model(tidy, cfg)["summary"], "DUMMY_A", 2030).erosion_low == pytest.approx(10.0)
-    # DUMMY_B has no observed peak -> NaN, not an error
-    assert m.loc[m["region"] == "DUMMY_B", "load_factor"].isna().all()
-    assert m.loc[m["region"] == "DUMMY_B", "irm_derated"].isna().all()
+    assert set(a["lf_method"]) == {model.LF_CALIBRATED}
+
+
+def test_no_observed_peak_falls_back_to_assumed_lf(tidy, cfg):
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["baseline"] = 0.6
+    cfg["load_factor"]["observed_peaks"] = {"DUMMY_A": [{"year": 2023, "peak_gw": 100.0, "source": "test"}]}
+    res = model.run_model(tidy, cfg)
+    m, s = res["metrics"], res["summary"]
+    b = m[m["region"] == "DUMMY_B"]
+    # DUMMY_B has no observed peak -> assumed LF = baseline, flagged, metrics computed
+    assert set(b["lf_method"]) == {model.LF_ASSUMED}
+    assert (b["load_factor"] == 0.6).all() and b["lf_year"].isna().all()
+    assert set(s.loc[s["region"] == "DUMMY_B", "lf_method"]) == {model.LF_ASSUMED}
+    assert set(s.loc[s["region"] == "DUMMY_A", "lf_method"]) == {model.LF_CALIBRATED}
+    # same numbers as the fixed method at LF 0.6
+    cfg_fixed = copy.deepcopy(cfg)
+    cfg_fixed["load_factor"]["method"] = "fixed"
+    fixed = model.run_model(tidy, cfg_fixed)["summary"]
+    cols = ["irm_nameplate", "irm_derated", "dc_share", "dc_peak_low_pct_peak", "erosion_low"]
+    pd.testing.assert_frame_equal(s.loc[s["region"] == "DUMMY_B", cols].reset_index(drop=True),
+                                  fixed.loc[fixed["region"] == "DUMMY_B", cols].reset_index(drop=True))
+
+
+def test_lf_method_for_fixed_and_override(tidy, cfg):
+    assert set(model.run_model(tidy, cfg)["summary"]["lf_method"]) == {model.LF_FIXED}
+    assert set(model.run_model(tidy, cfg, lf=0.6)["summary"]["lf_method"]) == {model.LF_OVERRIDE}
 
 
 def test_calibration_uses_first_year_with_data(tidy, cfg):

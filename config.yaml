@@ -35,11 +35,12 @@ load_factor:
   #   LF = annual_energy(year, demand_basis) / (8.76 * observed_peak_gw(year))
   # using the first entry of observed_peaks[region] whose year has demand data in
   # that grid case (WEO cases: 2024; AEO cases start in 2025 -> the 2025 entry).
-  # Regions without an observed peak are skipped with a warning (metrics NaN).
+  # Grid cases without a usable observed peak use the assumed LF = baseline, with
+  # lf_method = assumed and one warning (currently Europe); the others lf_method = calibrated.
   # fixed: LF = baseline for every region (used by the unit tests).
   method: calibrated
   baseline: 0.60
-  range: [0.55, 0.65]  # sensitivity band (fixed method)
+  range: [0.55, 0.65]  # band of the assumed LF: Monte Carlo draws LF ~ U(range) for lf_method = assumed
   sensitivity_steps: 11
   observed_peaks:
     US:   # Lower 48 (AEO covers the 50 states; Alaska + Hawaii add ~1-2 GW)
@@ -57,7 +58,8 @@ load_factor:
     # 2024 (p. 9): ENTSO-E peak load 452 253 MW, 10.01.2024 18:00-19:00 UTC, sum of
     # member TSOs. Not usable as is: WEO "Europe" generation (IEA aggregate, incl.
     # Turkiye, UK, Ukraine) / (8.76 * 452.253 GW) gives LF > 1, so the perimeters do
-    # not match. Europe's LF and peak-based metrics stay NaN; DC share is unaffected.
+    # not match. Europe therefore uses the assumed LF (load_factor.baseline,
+    # lf_method = assumed; Monte Carlo LF ~ U(load_factor.range)).
     Europe: []
 
 dc_load:
@@ -199,7 +201,7 @@ dc_2035_scaling:
 #   m  ~ U(low, high)                       multiplier on variable-renewable ELCC classes
 monte_carlo:
   n_draws: 10000
-  load_factor: {half_width: 0.03}   # LF ~ U(lf_calibrated - 0.03, lf_calibrated + 0.03)
+  load_factor: {half_width: 0.03}   # LF ~ U(lf_calibrated - 0.03, lf_calibrated + 0.03); assumed LF: U(load_factor.range)
   renewable_derating_multiplier: {low: 0.75, high: 1.25}
   quantiles: [0.05, 0.50, 0.95]
 

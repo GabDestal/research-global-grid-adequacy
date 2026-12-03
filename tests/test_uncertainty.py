@@ -116,3 +116,22 @@ def test_mc_lf_centred_on_row_lf(tidy, cfg):
     assert (150 - 100 * 0.6 / 0.57) / (100 * 0.6 / 0.57) * 100 <= r["p5"]
     assert r["p95"] <= (150 - 100 * 0.6 / 0.63) / (100 * 0.6 / 0.63) * 100
     assert r["p50"] == pytest.approx(50.0, abs=1.0)
+
+
+def test_assumed_lf_drawn_from_range(tidy, cfg):
+    # DUMMY_A calibrated (peak 100 GW -> LF 0.6), DUMMY_B without observed peak -> assumed LF
+    cfg["load_factor"]["method"] = "calibrated"
+    cfg["load_factor"]["baseline"] = 0.6
+    cfg["load_factor"]["range"] = [0.55, 0.65]
+    cfg["load_factor"]["observed_peaks"] = {"DUMMY_A": [{"year": 2023, "peak_gw": 100.0, "source": "test"}]}
+    _degenerate(cfg)   # calibrated rows: half-width 0 -> no LF spread; multiplier fixed at 1
+    mc = uncertainty.monte_carlo(tidy, cfg)
+    a = _get(mc, "DUMMY_A", 2023, "irm_derated")
+    assert a["lf_method"] == model.LF_CALIBRATED
+    assert a["p5"] == pytest.approx(50.0) and a["p95"] == pytest.approx(50.0)
+    b = _get(mc, "DUMMY_B", 2023, "irm_derated")
+    assert b["lf_method"] == model.LF_ASSUMED
+    # DUMMY_B 2023: F = 80 GW, P = 100 * 0.6 / LF with LF ~ U(0.55, 0.65)
+    irm = lambda lf: (80 - 100 * 0.6 / lf) / (100 * 0.6 / lf) * 100
+    assert irm(0.55) <= b["p5"] < b["p50"] < b["p95"] <= irm(0.65)
+    assert b["p50"] == pytest.approx(irm(0.60), abs=0.5)

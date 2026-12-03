@@ -5,7 +5,8 @@ Formulas
 Peak demand          P(y) [GW]   = D(y) [TWh] / (8.76 * LF)
                      D = generation or sales (config demand_basis)
 Load factor          LF = D(y_c) / (8.76 * observed_peak(y_c)), calibrated once per
-                     (region, grid case) at the first configured year y_c with data
+                     (region, grid case) at the first configured year y_c with data;
+                     without a usable observed peak, LF = load_factor.baseline (assumed)
 Perimeter            demand_basis == generation: AEO end-use capacity (EGC000:ha_*)
                      is added to nameplate and firm capacity
 Firm capacity        F(y) [GW]   = sum_tech C_tech(y) * ELCC(class(tech))
@@ -169,8 +170,13 @@ SCOPE_FULL = "full"                # capacity + demand: every metric
 SCOPE_DEMAND_ONLY = "demand_only"  # demand, no capacity: no IRM / firm capacity / erosion
 SCOPE_NO_GRID = "no_grid"          # neither
 
+# lf_method values. calibrated / assumed come from load_factor.method = calibrated
+# (assumed = load_factor.baseline for grid cases without a usable observed peak);
+# fixed = load_factor.method fixed; override = scalar lf passed to run_model.
+LF_CALIBRATED, LF_ASSUMED, LF_FIXED, LF_OVERRIDE = "calibrated", "assumed", "fixed", "override"
+
 SUMMARY_COLUMNS = [
-    "region", "year", "scenario", "grid_case", "scope", "margin_year",
+    "region", "year", "scenario", "grid_case", "scope", "lf_method", "margin_year",
     "irm_nameplate", "irm_derated", "dc_share", "dc_peak_low_pct_peak", "dc_peak_high_pct_peak",
     "erosion_low", "erosion_high",
 ]
@@ -259,15 +265,19 @@ def calibrate_load_factors(panel: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataF
     """One LF per (region, grid_case): LF = D(y) / (8.76 * observed_peak(y)) for the first
     entry of cfg['load_factor']['observed_peaks'][region] whose year has demand data.
 
-    Returns columns region, grid_case, load_factor, lf_year, lf_peak_gw. Grid cases
-    without a usable entry get NaN and a warning.
+    Returns columns region, grid_case, load_factor, lf_year, lf_peak_gw, lf_method.
+    Grid cases without a usable entry fall back to the assumed LF load_factor.baseline
+    (lf_method = assumed, one warning); the others have lf_method = calibrated.
     """
     peaks = cfg["load_factor"].get("observed_peaks") or {}
+    assumed = float(cfg["load_factor"]["baseline"])
+    _check_lf(assumed)
     dv = demand_variable(cfg)
     missing = tuple(r for r in cfg["regions"] if not peaks.get(r))
     if missing and missing not in _WARNED:
         _WARNED.add(missing)
-        log.warning("LF calibration: no observed peak in config for %s; their metrics will be NaN", list(missing))
+        log.warning("LF calibration: no observed peak in config for %s; using the assumed LF %.2f "
+                    "(load_factor.baseline, lf_method = assumed)", list(missing), assumed)
     rows = []
     for (region, case), g in panel.groupby(["region", "grid_case"]):
         if case == NO_CASE:
@@ -278,15 +288,16 @@ def calibrate_load_factors(panel: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataF
             if (region, case) not in _WARNED and peaks.get(region):  # regions with no peak at all: warned above
                 _WARNED.add((region, case))
                 log.warning("LF calibration: no observed peak with %s data for %s / %r (have years %s); "
-                            "metrics NaN", dv, region, case, [e["year"] for e in peaks.get(region) or []])
-            rows.append((region, case, np.nan, np.nan, np.nan))
+                            "using the assumed LF %.2f", dv, region, case,
+                            [e["year"] for e in peaks.get(region) or []], assumed)
+            rows.append((region, case, assumed, np.nan, np.nan, LF_ASSUMED))
             continue
         lf = demand[hit["year"]] / (HOURS_PER_YEAR_THOUSANDS * hit["peak_gw"])
         _check_lf(lf)
         log.info("LF calibration %s / %r: %s %d = %.1f TWh, peak %.1f GW -> LF %.4f",
                  region, case, dv, hit["year"], demand[hit["year"]], hit["peak_gw"], lf)
-        rows.append((region, case, lf, hit["year"], hit["peak_gw"]))
-    return pd.DataFrame(rows, columns=["region", "grid_case", "load_factor", "lf_year", "lf_peak_gw"])
+        rows.append((region, case, lf, hit["year"], hit["peak_gw"], LF_CALIBRATED))
+    return pd.DataFrame(rows, columns=["region", "grid_case", "load_factor", "lf_year", "lf_peak_gw", "lf_method"])
 
 
 def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float | None = None,
@@ -296,6 +307,7 @@ def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float | None =
     IRM, DC share and the DC peak band.
 
     lf: scalar LF for every row; None -> config (load_factor.method calibrated or fixed).
+    Column lf_method: calibrated / assumed (calibrated method), fixed, or override (scalar lf).
     """
     v = cfg["variables"]
     factors = tech_factors(cfg, vre_multiplier, class_overrides)
@@ -309,10 +321,12 @@ def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float | None =
     if lf is not None:
         _check_lf(lf)
         out["load_factor"] = float(lf)
+        out["lf_method"] = LF_OVERRIDE
     elif cfg["load_factor"].get("method", "fixed") == "calibrated":
         out = out.merge(calibrate_load_factors(out, cfg), on=["region", "grid_case"], how="left")
     elif cfg["load_factor"]["method"] == "fixed":
         out["load_factor"] = float(cfg["load_factor"]["baseline"])
+        out["lf_method"] = LF_FIXED
     else:
         raise ValueError(f"load_factor.method must be calibrated or fixed, got {cfg['load_factor']['method']!r}")
     lfs = out["load_factor"].dropna()

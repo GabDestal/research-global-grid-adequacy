@@ -12,7 +12,7 @@ import pandas as pd
 
 from src import model
 
-INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "scope", "margin_year", "metric"]
+INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "scope", "lf_method", "margin_year", "metric"]
 
 
 def _qname(q: float) -> str:
@@ -26,6 +26,7 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     Draw k (independent uniforms, cfg['monte_carlo']):
       LF_k = LF_row + h * (2 v_k - 1), v_k ~ U(0, 1), h = load_factor.half_width
              (LF_row = calibrated LF of the region / grid case; one v per draw for all rows)
+             rows with lf_method = assumed: LF_k = lo + v_k * (hi - lo), [lo, hi] = load_factor.range
       u_k  ~ U(0, 1);  DCpeak_k(y) = low(y) + u_k * (high(y) - low(y))
              (one u per draw for every year: the DC peak sits at the same
              position in its band at the base and horizon years)
@@ -55,6 +56,10 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
 
     hw = float(mc["load_factor"]["half_width"])
     lf = met["load_factor"].to_numpy(float)[:, None] + hw * (2.0 * v[None, :] - 1.0)
+    # Assumed LF (no usable observed peak): LF ~ U(load_factor.range), same v draws.
+    r_lo, r_hi = (float(x) for x in cfg["load_factor"]["range"])
+    assumed = (met["lf_method"] == model.LF_ASSUMED).to_numpy()
+    lf = np.where(assumed[:, None], r_lo + (r_hi - r_lo) * v[None, :], lf)
     finite = lf[np.isfinite(lf)]
     if len(finite):
         model._check_lf(finite)
@@ -98,7 +103,7 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
             valid = arr[i][np.isfinite(arr[i])]
             r = met.loc[i]
             rec = {"region": r["region"], "year": int(r["year"]), "scenario": r["scenario"],
-                   "grid_case": r["grid_case"], "scope": r["scope"], "margin_year": int(r["margin_year"]),
+                   "grid_case": r["grid_case"], "scope": r["scope"], "lf_method": r["lf_method"], "margin_year": int(r["margin_year"]),
                    "metric": metric}
             quant = np.quantile(valid, qs) if len(valid) else [np.nan] * len(qs)
             rec.update({_qname(q): float(v) for q, v in zip(qs, quant)})

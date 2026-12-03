@@ -24,7 +24,7 @@ Europe and China have **no reserve margin and no erosion**: regional installed c
 | Metric | Formula |
 |---|---|
 | Peak demand | P(y) [GW] = D(y) [TWh] / (8.76 × LF); D = generation (default) or sales, config `demand_basis` |
-| Load factor | calibrated per region and grid case: LF = D(y_c) / (8.76 × observed peak(y_c)), y_c = 2024 (2025 for AEO); observed peaks in `config.yaml` → `load_factor.observed_peaks` |
+| Load factor | calibrated per region and grid case: LF = D(y_c) / (8.76 × observed peak(y_c)), y_c = 2024 (2025 for AEO); observed peaks in `config.yaml` → `load_factor.observed_peaks`. Without a usable observed peak (Europe): assumed LF = `load_factor.baseline` (0.60). Column `lf_method` = `calibrated` or `assumed` |
 | Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × ELCC(class), PJM 2028/29 BRA class ratings. With the generation basis, AEO end-use capacity (EGC000:ha_*) is included |
 | DC load share | DC_TWh(y) / D(y) × 100 |
 | DC peak band | low = DC TWh / 8.76 (average load); high = IEA installed DC GW (full coincidence) |
@@ -95,13 +95,13 @@ tests/               unit tests and dummy fixtures
 
 ## Outputs
 
-- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), `scope` (`full`, `demand_only` or `no_grid`), margin_year, then, all in %:
+- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), `scope` (`full`, `demand_only` or `no_grid`), `lf_method` (`calibrated` or `assumed`), margin_year, then, all in %:
   - irm_nameplate, irm_derated, erosion_low, erosion_high: `full` rows only (NaN for `demand_only`)
   - dc_share: every row with demand and DC data
-  - dc_peak_low_pct_peak, dc_peak_high_pct_peak (DC peak band as % of system peak P): every row with a calibrated LF, demand and DC data (comparable across the three regions)
-  - NaN also where an input is missing, e.g. no calibrated LF (no observed peak in config) or no DC data for the year
-- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 by `metric`, with `scope`; `share_valid` = share of draws with a finite value
-  - `full` rows: irm_derated (all years) and erosion (2030, 2035), over LF ~ U(calibrated LF ± 0.03), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25)
+  - dc_peak_low_pct_peak, dc_peak_high_pct_peak (DC peak band as % of system peak P): every row with an LF, demand and DC data (comparable across the three regions; check `lf_method`)
+  - NaN also where an input is missing, e.g. no DC data for the year
+- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 by `metric`, with `scope` and `lf_method`; `share_valid` = share of draws with a finite value. LF draws: U(calibrated LF ± 0.03) where `lf_method = calibrated`, U(0.55, 0.65) (`load_factor.range`) where `lf_method = assumed`
+  - `full` rows: irm_derated (all years) and erosion (2030, 2035), over LF, DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25)
   - `demand_only` rows: dc_peak_pct_peak (DC peak / P × 100, LF and DC-peak draws) and dc_share (no sampled input, so p5 = p50 = p95)
 - `outputs/tables/derating_sensitivity.csv`: irm_summary rerun one assumption at a time (`case`): wind/solar ELCC × 0.75 and × 1.25, conventional hydro ELCC 0.35 and 0.85 (affects `full` rows only)
 - `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, LF, `scope`, ...)
@@ -112,7 +112,7 @@ tests/               unit tests and dummy fixtures
 ## Limitations (to be expanded)
 
 - No reserve margin, firm capacity or margin erosion for Europe and China: regional installed capacity by technology is only in the paid IEA WEO Extended Dataset, and the free dataset has electrical capacity for World only. Those regions are demand-side only (`scope = demand_only`).
-- Europe is the IEA "Europe" aggregate (broader than the EU-27, includes e.g. the UK, Norway, Türkiye, Ukraine). There is no observed 2024 peak on that perimeter: the ENTSO-E peak load 2024 (Statistical Factsheet 2024, sum of member TSOs) covers a smaller area, and dividing IEA Europe generation by it gives a load factor above 1. Europe's observed peak is therefore left empty, so its LF and every peak-based metric (DC peak % of system peak and its Monte Carlo interval) are NaN; DC share does not need the LF.
+- Europe is the IEA "Europe" aggregate (broader than the EU-27, includes e.g. the UK, Norway, Türkiye, Ukraine). There is no observed 2024 peak on that perimeter: the ENTSO-E peak load 2024 (Statistical Factsheet 2024, sum of member TSOs) covers a smaller area, and dividing IEA Europe generation by it gives a load factor above 1. Europe's observed peak is therefore left empty and Europe uses an **assumed** load factor, `load_factor.baseline` = 0.60 (`lf_method = assumed`), drawn from U(0.55, 0.65) in the Monte Carlo. Europe's peak-based metrics (DC peak % of system peak) rest on that assumption, not on an observed peak, and are less robust than the calibrated US and China values; DC share does not use the LF.
 - A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
 - Derated IRM applies PJM ELCC class ratings to the US as a whole, although they are specific to PJM's 2028/29 risk profile. Some technologies have no PJM class and use a proxy (marked in `config.yaml`). Transmission limits and imports are ignored.
 - The LF is calibrated on one year and held constant; the US observed peak is Lower 48 while AEO covers the 50 states. Conventional hydro uses a 0.75 placeholder (no PJM class).
