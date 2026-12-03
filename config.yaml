@@ -363,16 +363,20 @@ iea:
     Total electricity consumption (TWh): {variable: dc_consumption_total, unit: TWh}
     IT electricity consumption (TWh): {variable: dc_consumption_it_total, unit: TWh}
 
-# IEA World Energy Outlook 2025 Free Dataset (manual download, CC BY-NC-SA 4.0 IGO)
-# into paths.raw_iea_weo. Grid side for Europe, China and the US (2024 base).
-# Long format, one value per row. Every label below is TODO: VERIFY against the
-# downloaded file. A wrong label fails loudly (no rows / total check), it is never
-# silently dropped. The free dataset has 2023, 2024, 2035 (no 2030): 2030 is
-# interpolated linearly from 2024 and 2035 and flagged interpolated=True.
+# IEA World Energy Outlook 2026 Free Dataset, Annex A key regions
+# (WEO2026_AnnexA_Free_Dataset_Regions.csv, manual download, CC BY-NC-SA 4.0 IGO)
+# in paths.raw_iea_weo. Demand side for Europe and China: electricity generation only.
+# The free dataset has no regional electrical capacity (World only; regional capacity
+# is in the paid WEO Extended Dataset), so Europe and China are demand-only
+# (scope = demand_only: no IRM, no erosion). The US grid side comes from AEO only.
+# Long format, one value per row. Labels below checked against the 2026 CSV
+# (2026-12-03). A wrong label fails loudly (no rows), it is never silently dropped.
+# The file has 2010, 2024, 2025 (Historical) and 2035, 2050 (STEPS, CPS); no 2023,
+# no 2030: 2030 is interpolated linearly from 2024 and 2035 (interpolated=True).
 iea_weo:
   file_glob: "*.csv"            # every matching file in the folder is read and concatenated
-  required: false               # until downloaded: warn and skip
-  source_id: IEA_WEO2025
+  required: false               # if no file: warn and skip
+  source_id: IEA_WEO2026
   columns:                      # file column -> role
     scenario: SCENARIO
     category: CATEGORY
@@ -383,15 +387,17 @@ iea_weo:
     year: YEAR
     value: VALUE
   scenarios:                    # file label -> grid_case label
-    Stated Policies Scenario: WEO-2025 STEPS
-    Current Policies Scenario: WEO-2025 CPS
+    Stated Policies Scenario: WEO-2026 STEPS
+    Current Policies Scenario: WEO-2026 CPS
   # Rows under these scenario labels are history and are copied to every scenario.
   history_scenarios: [Historical]
-  regions:                      # file label -> tidy region (Europe = IEA Europe, same perimeter as Energy and AI)
-    United States: US
+  # file label -> tidy region. "Europe" = the IEA Europe aggregate (same perimeter as
+  # the Energy and AI DC data), not "European Union". "United States" is not mapped:
+  # the US grid side is AEO only (full scope).
+  regions:
     Europe: Europe
     China: CN
-  years: [2023, 2024, 2035]
+  years: [2024, 2025, 2035]
   interpolate:
     "2030": [2024, 2035]        # target year: [from, to]
   generation:
@@ -399,6 +405,10 @@ iea_weo:
     raw_unit: TWh
     variable: total_generation_twh
   capacity:
+    # false: if the file has no rows matching `match`, log one INFO line and load
+    # generation only (demand-only scope). Present capacity rows are always checked.
+    # Product labels below are unverified (the free 2026 file has no capacity rows).
+    required: false
     match: {flow: Electrical capacity}
     raw_unit: GW
     total_product: Total

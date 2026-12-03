@@ -25,8 +25,8 @@ Record every file in `data/DATA_SOURCES.md`.
 ## `iea_weo/`: manual download
 Currently here: the *World Energy Outlook 2026 Free Dataset* (`WEO2026_AnnexA_Free_Dataset_Regions.csv`, `WEO2026_Free_Dataset.xlsx`).
 
-- The free dataset has electricity generation for the US, Europe and China but electrical capacity for **World only**. The loader needs `Electrical capacity` by technology per region, so with this file the run stops with `WEO: no capacity rows`.
-- Regional capacity by technology is in the paid *WEO 2026 Extended Dataset*: https://www.iea.org/data-and-statistics/data-product/world-energy-outlook-2026-extended-dataset-2
+- Source page: https://www.iea.org/data-and-statistics/data-product/world-energy-outlook-2026-free-dataset-2 (free IEA account, CC BY-NC-SA 4.0 IGO).
+- Used: electricity generation (`Electricity generation` / `Total`, TWh) for `Europe` (IEA aggregate) and `China`, Historical 2024–2025 and STEPS / CPS 2035. Labels and years are set in `config.yaml` → `iea_weo` and were checked against this CSV.
+- The free dataset has electrical capacity for **World only**. With `iea_weo.capacity.required: false` the loader logs one INFO line and loads generation only; Europe and China are then demand-only (no reserve margin, no erosion). Regional capacity by technology is in the paid *WEO 2026 Extended Dataset* (https://www.iea.org/data-and-statistics/data-product/world-energy-outlook-2026-extended-dataset-2); if it is ever added, its capacity labels in `config.yaml` must be checked first.
 - Every file matching `config.yaml` → `iea_weo.file_glob` (`*.csv`) is read; the .xlsx is not.
-- After replacing the file, check the column names and the scenario / region / flow / product labels and years against `config.yaml` → `iea_weo` (still written for the 2025 edition) and fix them there. A wrong label stops the run with an error.
-- If no matching file is here, the loader skips WEO with a warning (no grid data for Europe, China, US-2024).
+- A wrong label stops the run with an error. If no matching file is here, the loader skips WEO with a warning (no generation data for Europe, China).

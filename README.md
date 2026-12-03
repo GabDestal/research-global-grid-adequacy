@@ -7,11 +7,18 @@ Deliverable: an automated, reproducible and modular pipeline.
 
 > Status: `ingest`, `process` and `model` are implemented and tested; `uncertainty` runs the Monte Carlo and the derating sensitivity. `validate` (AEO backtest) and `plot` are still stubs and are skipped with a warning.
 >
-> Known data gap: the WEO 2026 *Free* Dataset in `data/raw/iea_weo/` has electricity generation for the US, Europe and China but **no regional electrical capacity**, so the WEO loader stops the run. Regional capacity by technology is only in the paid WEO Extended Dataset. Until it is available, Europe and China have no grid-side metrics (see [`data/raw/README.md`](data/raw/README.md)).
-
 ## Research question
 
 How much of the grid's adequacy buffer does data center (DC) demand growth use up between 2024 and 2035 in the US, Europe and China, and how sensitive is that answer to the load factor and DC growth assumptions?
+
+## Scope
+
+| Region | Grid side | Metrics | `scope` |
+|---|---|---|---|
+| US | EIA AEO2026: Counterfactual Baseline, High and Low Economic Growth (capacity by technology, generation) | IRM nameplate and derated, DC share, DC peak band, margin erosion, Monte Carlo | `full` |
+| Europe, China | IEA WEO 2026 Free Dataset: electricity generation only (STEPS, CPS) | DC share, DC peak band as % of system peak, Monte Carlo of both | `demand_only` |
+
+Europe and China have **no reserve margin and no erosion**: regional installed capacity is only in the paid IEA WEO Extended Dataset. Their capacity-based columns are left NaN and the rows carry `scope = demand_only`; no value is filled in. DC data for all three regions come from the IEA *Energy and AI* report. "Europe" is the IEA Europe aggregate, the same perimeter in the WEO and Energy and AI data, not the EU-27.
 
 ### Metrics
 | Metric | Formula |
@@ -21,7 +28,8 @@ How much of the grid's adequacy buffer does data center (DC) demand growth use u
 | Installed reserve margin | IRM(y) % = (C(y) − P(y)) / P(y) × 100, reported twice: nameplate C and derated firm capacity F = Σ C_tech × ELCC(class), PJM 2028/29 BRA class ratings. With the generation basis, AEO end-use capacity (EGC000:ha_*) is included |
 | DC load share | DC_TWh(y) / D(y) × 100 |
 | DC peak band | low = DC TWh / 8.76 (average load); high = IEA installed DC GW (full coincidence) |
-| Margin erosion | E(y) % = (DCpeak(y) − DCpeak(2024)) / (F − P)(m) × 100 for y = 2030, 2035, low and high band; m = 2024 (WEO grid cases), 2025 for the AEO robustness variant |
+| DC peak % of system peak (`demand_only` rows) | DCpeak_low(y) / P(y) × 100 and DCpeak_high(y) / P(y) × 100 |
+| Margin erosion (`full` rows) | E(y) % = (DCpeak(y) − DCpeak(2024)) / (F − P)(m) × 100 for y = 2030, 2035, low and high band; m = 2025 for the AEO grid cases (AEO2026 starts in 2025) |
 
 ## Setup
 
@@ -35,14 +43,14 @@ cp .env.example .env            # EIA_API_KEY: only for the API path (backtest v
 Inputs are manually downloaded files, committed under `data/raw/` (see [`data/raw/README.md`](data/raw/README.md)):
 - `eia/`: AEO2026 tables 5, 8, 9, 16 (.xlsx), baseline in `eia/`, High / Low Economic Growth in `eia/high/` and `eia/low/`; AEO Retrospective 2025 in `eia/retrospective/`
 - `iea/`: IEA *Energy and AI* data annex (.xlsx)
-- `iea_weo/`: IEA World Energy Outlook dataset (grid side for Europe, China and the US 2024)
+- `iea_weo/`: IEA World Energy Outlook 2026 Free Dataset (electricity generation for Europe and China)
 
 ## Run
 
 ```bash
 python main.py --stage all                 # full pipeline
 python main.py --stage ingest --refresh    # (API path, not wired in yet) re-fetch the EIA API
-python main.py --stage all --offline       # (API path, not wired in yet) cached raw data only
+python main.py --stage all --offline       # no network (all current inputs are local files)
 python main.py --stage model --input tests/fixtures/dummy_tidy.csv   # smoke test on dummy data
 pytest
 ```
@@ -56,10 +64,10 @@ Every parameter (LF, years, scenarios, MC draws, seed, paths) lives in [`config.
 flowchart LR
     EIA[(EIA AEO2026 .xlsx<br/>Tables 5, 8, 9, 16<br/>3 cases)] --> ING[ingest]
     IEA[(IEA Energy and AI<br/>data annex .xlsx)] --> ING
-    WEO[(IEA WEO dataset<br/>generation + capacity)] --> ING
+    WEO[(IEA WEO 2026 Free<br/>generation only<br/>Europe, China)] --> ING
     ING --> PROC[process<br/>units → TWh/GW<br/>tidy long table,<br/>regional DC 2035 scaling]
     PROC --> TIDY[(data/processed/tidy.parquet)]
-    TIDY --> MOD[model<br/>P, IRM, DC share, erosion]
+    TIDY --> MOD[model<br/>full: P, IRM, DC share, erosion<br/>demand_only: P, DC share,<br/>DC peak % of P]
     TIDY --> UNC[uncertainty<br/>Monte Carlo, derating sensitivity<br/>TODO: LF sweep, CAGR vs official,<br/>scenario bands]
     TIDY --> VAL[validate — TODO<br/>AEO vintage backtest,<br/>interval coverage]
     MOD --> PLOT[plot]
@@ -87,18 +95,26 @@ tests/               unit tests and dummy fixtures
 
 ## Outputs
 
-- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), margin_year, irm_nameplate, irm_derated, dc_share, erosion_low, erosion_high (all %)
-- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 of irm_derated (all years) and erosion (2030, 2035) over LF ~ U(calibrated LF ± 0.03), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25); `share_valid` = share of draws with a positive buffer
-- `outputs/tables/derating_sensitivity.csv`: irm_summary rerun one assumption at a time (`case`): wind/solar ELCC × 0.75 and × 1.25, conventional hydro ELCC 0.35 and 0.85
-- `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, ...)
+- `outputs/tables/irm_summary.csv`: region, year, scenario (IEA DC), grid_case (AEO case or WEO scenario), `scope` (`full`, `demand_only` or `no_grid`), margin_year, then, all in %:
+  - irm_nameplate, irm_derated, erosion_low, erosion_high: `full` rows only (NaN for `demand_only`)
+  - dc_share: every row with demand and DC data
+  - dc_peak_low_pct_peak, dc_peak_high_pct_peak (DC peak band as % of system peak P): `demand_only` rows only (NaN for `full`)
+  - NaN also where an input is missing, e.g. no calibrated LF (no observed peak in config) or no DC data for the year
+- `outputs/tables/erosion_intervals.csv`: Monte Carlo p5 / p50 / p95 by `metric`, with `scope`; `share_valid` = share of draws with a finite value
+  - `full` rows: irm_derated (all years) and erosion (2030, 2035), over LF ~ U(calibrated LF ± 0.03), DC peak ~ U(low, high) and the wind/solar ELCC multiplier ~ U(0.75, 1.25)
+  - `demand_only` rows: dc_peak_pct_peak (DC peak / P × 100, LF and DC-peak draws) and dc_share (no sampled input, so p5 = p50 = p95)
+- `outputs/tables/derating_sensitivity.csv`: irm_summary rerun one assumption at a time (`case`): wind/solar ELCC × 0.75 and × 1.25, conventional hydro ELCC 0.35 and 0.85 (affects `full` rows only)
+- `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, LF, `scope`, ...)
 - `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
 - `outputs/run.log`: run log
 - `outputs/run_metadata.json`: config snapshot, git hash, timestamp, data retrieval dates
 
 ## Limitations (to be expanded)
 
+- No reserve margin, firm capacity or margin erosion for Europe and China: regional installed capacity by technology is only in the paid IEA WEO Extended Dataset, and the free dataset has electrical capacity for World only. Those regions are demand-side only (`scope = demand_only`).
+- Europe is the IEA "Europe" aggregate (broader than the EU-27, includes e.g. the UK, Norway, Türkiye). Any observed peak used to calibrate its LF (e.g. ENTSO-E) must be checked against that perimeter. Until a Europe observed peak is in `config.yaml`, Europe's LF and every peak-based metric (DC peak % of system peak) are NaN; DC share does not need the LF.
 - A single annual load factor is a crude stand-in for peak demand. Real peaks depend on hourly shape, weather and demand response.
-- Derated IRM applies PJM ELCC class ratings to every region (US-wide, Europe, China), although they are specific to PJM's 2028/29 risk profile. Some technologies have no PJM class and use a proxy (marked in `config.yaml`). Transmission limits and imports are ignored.
+- Derated IRM applies PJM ELCC class ratings to the US as a whole, although they are specific to PJM's 2028/29 risk profile. Some technologies have no PJM class and use a proxy (marked in `config.yaml`). Transmission limits and imports are ignored.
 - The LF is calibrated on one year and held constant; the US observed peak is Lower 48 while AEO covers the 50 states. Conventional hydro uses a 0.75 placeholder (no PJM class).
 - WEO 2030 is interpolated linearly between 2024 and 2035 (`interpolated` flag). Regional DC 2035 is regional 2030 scaled by the World 2035/2030 ratio (`exploratory` flag); regional DC for non-Base IEA scenarios is Base × World scenario / World Base (`derived_from_world_ratio` flag).
 - Europe (the IEA aggregate, broader than the EU-27) and China are treated as single copper-plate regions.

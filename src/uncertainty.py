@@ -12,7 +12,7 @@ import pandas as pd
 
 from src import model
 
-INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "margin_year", "metric"]
+INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "scope", "margin_year", "metric"]
 
 
 def _qname(q: float) -> str:
@@ -34,6 +34,12 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     P_k = D / (8.76 LF_k). Erosion draws with a non-positive buffer are NaN and
     excluded from the quantiles; `share_valid` reports the fraction kept.
     Grid and DC inputs are otherwise held at their scenario values.
+
+    Metrics by scope (model.grid_scope):
+      full        -> irm_derated (every year), erosion (horizon years)
+      demand_only -> dc_share (no sampled input: p5 = p50 = p95 = deterministic value)
+                     and dc_peak_pct_peak = DCpeak_k / P_k * 100 (LF and DC-peak draws)
+    no_grid rows are not reported.
 
     Returns long rows: INTERVAL_COLUMNS + p<q> for cfg quantiles + share_valid.
     """
@@ -75,15 +81,25 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     ero[i] = np.where(buffer > 0, (dcp[i] - dcp[b]) / buffer * 100.0, np.nan)
 
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dc_pct = np.where(peak > 0, dcp / peak * 100.0, np.nan)
+    dc_share = np.broadcast_to(met["dc_share"].to_numpy(float)[:, None], irm.shape)
+
+    scope = met["scope"].to_numpy()
+    full = scope == model.SCOPE_FULL
+    demand_only = scope == model.SCOPE_DEMAND_ONLY
     qs = mc["quantiles"]
     rows = []
-    for metric, arr, mask in (("irm_derated", irm, np.ones(len(met), bool)),
-                              ("erosion", ero, met["year"].isin(horizons).to_numpy())):
+    for metric, arr, mask in (("irm_derated", irm, full),
+                              ("erosion", ero, full & met["year"].isin(horizons).to_numpy()),
+                              ("dc_share", dc_share, demand_only),
+                              ("dc_peak_pct_peak", dc_pct, demand_only)):
         for i in np.flatnonzero(mask):
             valid = arr[i][np.isfinite(arr[i])]
             r = met.loc[i]
             rec = {"region": r["region"], "year": int(r["year"]), "scenario": r["scenario"],
-                   "grid_case": r["grid_case"], "margin_year": int(r["margin_year"]), "metric": metric}
+                   "grid_case": r["grid_case"], "scope": r["scope"], "margin_year": int(r["margin_year"]),
+                   "metric": metric}
             quant = np.quantile(valid, qs) if len(valid) else [np.nan] * len(qs)
             rec.update({_qname(q): float(v) for q, v in zip(qs, quant)})
             rec["share_valid"] = len(valid) / n
