@@ -18,7 +18,7 @@ DC peak band         low  = DC_TWh / 8.76            (average load)
                      high = IEA installed DC GW      (full coincidence)
 Margin erosion       E(y) [%]    = (DCpeak(y) - DCpeak(y0)) / (F(m) - P(m)) * 100
                      y0 = base year, m = margin year (per grid source); NaN if F(m) <= P(m).
-DC peak % of peak    DCpeak_band(y) / P(y) * 100, band = low / high  (demand_only rows only)
+DC peak % of peak    DCpeak_band(y) / P(y) * 100, band = low / high  (every scope)
 
 Scope (per region / grid case): full = capacity data (all metrics); demand_only =
 demand but no capacity (IRM, firm capacity and erosion stay NaN); no_grid = neither.
@@ -353,11 +353,10 @@ def compute_metrics(panel: pd.DataFrame, cfg: dict[str, Any], lf: float | None =
     out["dc_peak_low_gw"] = dc_peak_low_gw(out[v["dc_consumption"]]) if method in ("low", "both") else np.nan
     out["dc_peak_high_gw"] = out[v["dc_capacity"]] if method in ("high", "both") else np.nan
 
-    # Demand-only grid cases (no capacity data): DC peak band as a share of system peak.
+    # DC peak band as a share of system peak (every scope; NaN without LF or demand).
     out["scope"] = grid_scope(out, cfg)
-    demand_only = out["scope"] == SCOPE_DEMAND_ONLY
     for band in ("low", "high"):
-        out[f"dc_peak_{band}_pct_peak"] = (out[f"dc_peak_{band}_gw"] / peak * 100.0).where(demand_only)
+        out[f"dc_peak_{band}_pct_peak"] = out[f"dc_peak_{band}_gw"] / peak * 100.0
     return out
 
 

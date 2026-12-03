@@ -53,8 +53,11 @@ load_factor:
       - year: 2024
         peak_gw: 1451.0
         source: "NEA (National Energy Administration), 2024 maximum load"
-    # TODO: ENTSO-E Transparency Platform, 2024 max hourly load. ENTSO-E covers its
-    # member TSOs, which is not exactly IEA "Europe": document the perimeter gap.
+    # Left empty on purpose (group decision 2026-12-03). ENTSO-E Statistical Factsheet
+    # 2024 (p. 9): ENTSO-E peak load 452 253 MW, 10.01.2024 18:00-19:00 UTC, sum of
+    # member TSOs. Not usable as is: WEO "Europe" generation (IEA aggregate, incl.
+    # Turkiye, UK, Ukraine) / (8.76 * 452.253 GW) gives LF > 1, so the perimeters do
+    # not match. Europe's LF and peak-based metrics stay NaN; DC share is unaffected.
     Europe: []
 
 dc_load:

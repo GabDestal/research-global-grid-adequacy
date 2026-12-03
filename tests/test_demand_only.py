@@ -136,11 +136,14 @@ def test_demand_only_dc_peak_share_of_system_peak(tidy, cfg):
     assert a30.dc_peak_high_pct_peak == pytest.approx(20 / 110 * 100)
 
 
-def test_full_scope_unchanged_and_without_demand_only_metrics(tidy, cfg):
+def test_full_scope_unchanged_and_has_dc_peak_share(tidy, cfg):
     s = model.run_model(tidy, cfg)["summary"]
     b = s[s["region"] == "DUMMY_B"]
     assert set(b["scope"]) == {model.SCOPE_FULL}
-    assert b[["dc_peak_low_pct_peak", "dc_peak_high_pct_peak"]].isna().all().all()
+    m = model.run_model(tidy, cfg)["metrics"]
+    b23 = _row(m[m["region"] == "DUMMY_B"], "DUMMY_B", 2023)
+    assert b23.dc_peak_low_pct_peak == pytest.approx(b23.dc_peak_low_gw / b23.peak_demand_gw * 100)
+    assert b23.dc_peak_high_pct_peak == pytest.approx(b23.dc_peak_high_gw / b23.peak_demand_gw * 100)
     full = model.run_model(load_tidy(FIXTURE), cfg)["summary"]
     cols = ["irm_nameplate", "irm_derated", "dc_share", "erosion_low", "erosion_high"]
     pd.testing.assert_frame_equal(b[cols].reset_index(drop=True),
