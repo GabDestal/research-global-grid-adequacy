@@ -451,6 +451,8 @@ paths:
   cache: outputs/cache
   log_file: outputs/run.log
   run_metadata: outputs/run_metadata.json
+  lf_sensitivity: outputs/tables/lf_sensitivity.csv
+  scenario_bands: outputs/tables/scenario_bands.csv
 
 # Logged (not asserted) after the model stage: WARNING if a check fails.
 sanity_checks:
