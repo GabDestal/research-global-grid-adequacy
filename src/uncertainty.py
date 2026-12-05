@@ -11,8 +11,8 @@ import numpy as np
 import pandas as pd
 
 from src import model
-
-INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "margin_year", "metric"]
+from src.data_processing import TIDY_COLUMNS
+INTERVAL_COLUMNS = ["region", "year", "scenario", "grid_case", "scope", "lf_method", "margin_year", "metric"]
 
 
 def _qname(q: float) -> str:
@@ -26,6 +26,7 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     Draw k (independent uniforms, cfg['monte_carlo']):
       LF_k = LF_row + h * (2 v_k - 1), v_k ~ U(0, 1), h = load_factor.half_width
              (LF_row = calibrated LF of the region / grid case; one v per draw for all rows)
+             rows with lf_method = assumed: LF_k = lo + v_k * (hi - lo), [lo, hi] = load_factor.range
       u_k  ~ U(0, 1);  DCpeak_k(y) = low(y) + u_k * (high(y) - low(y))
              (one u per draw for every year: the DC peak sits at the same
              position in its band at the base and horizon years)
@@ -34,6 +35,12 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     P_k = D / (8.76 LF_k). Erosion draws with a non-positive buffer are NaN and
     excluded from the quantiles; `share_valid` reports the fraction kept.
     Grid and DC inputs are otherwise held at their scenario values.
+
+    Metrics by scope (model.grid_scope):
+      full        -> irm_derated (every year), erosion (horizon years)
+      demand_only -> dc_share (no sampled input: p5 = p50 = p95 = deterministic value)
+                     and dc_peak_pct_peak = DCpeak_k / P_k * 100 (LF and DC-peak draws)
+    no_grid rows are not reported.
 
     Returns long rows: INTERVAL_COLUMNS + p<q> for cfg quantiles + share_valid.
     """
@@ -49,6 +56,10 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
 
     hw = float(mc["load_factor"]["half_width"])
     lf = met["load_factor"].to_numpy(float)[:, None] + hw * (2.0 * v[None, :] - 1.0)
+    # Assumed LF (no usable observed peak): LF ~ U(load_factor.range), same v draws.
+    r_lo, r_hi = (float(x) for x in cfg["load_factor"]["range"])
+    assumed = (met["lf_method"] == model.LF_ASSUMED).to_numpy()
+    lf = np.where(assumed[:, None], r_lo + (r_hi - r_lo) * v[None, :], lf)
     finite = lf[np.isfinite(lf)]
     if len(finite):
         model._check_lf(finite)
@@ -75,15 +86,25 @@ def monte_carlo(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     ero[i] = np.where(buffer > 0, (dcp[i] - dcp[b]) / buffer * 100.0, np.nan)
 
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dc_pct = np.where(peak > 0, dcp / peak * 100.0, np.nan)
+    dc_share = np.broadcast_to(met["dc_share"].to_numpy(float)[:, None], irm.shape)
+
+    scope = met["scope"].to_numpy()
+    full = scope == model.SCOPE_FULL
+    demand_only = scope == model.SCOPE_DEMAND_ONLY
     qs = mc["quantiles"]
     rows = []
-    for metric, arr, mask in (("irm_derated", irm, np.ones(len(met), bool)),
-                              ("erosion", ero, met["year"].isin(horizons).to_numpy())):
+    for metric, arr, mask in (("irm_derated", irm, full),
+                              ("erosion", ero, full & met["year"].isin(horizons).to_numpy()),
+                              ("dc_share", dc_share, demand_only),
+                              ("dc_peak_pct_peak", dc_pct, demand_only)):
         for i in np.flatnonzero(mask):
             valid = arr[i][np.isfinite(arr[i])]
             r = met.loc[i]
             rec = {"region": r["region"], "year": int(r["year"]), "scenario": r["scenario"],
-                   "grid_case": r["grid_case"], "margin_year": int(r["margin_year"]), "metric": metric}
+                   "grid_case": r["grid_case"], "scope": r["scope"], "lf_method": r["lf_method"], "margin_year": int(r["margin_year"]),
+                   "metric": metric}
             quant = np.quantile(valid, qs) if len(valid) else [np.nan] * len(qs)
             rec.update({_qname(q): float(v) for q, v in zip(qs, quant)})
             rec["share_valid"] = len(valid) / n
@@ -123,19 +144,108 @@ def lf_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
 
     Note: higher LF -> lower peak -> higher IRM, so the band edges come from the
     range endpoints; still compute the full grid for plotting.
-
-    TODO: implement.
     """
-    raise NotImplementedError("lf_sensitivity: TODO")
+    lf_cfg = cfg["load_factor"]
+    lo, hi = (float(x) for x in lf_cfg["range"])
+    steps = int(lf_cfg["sensitivity_steps"])
+    grid = np.linspace(lo, hi, steps)
+
+    frames = []
+    for val in grid:
+        summary = model.run_model(tidy, cfg, lf=float(val))["summary"]
+        grouped = (
+            summary.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
+            .median()
+        )
+        frames.append(grouped.assign(lf_value=float(val)))
+
+    if not frames:
+        return pd.DataFrame(columns=["region", "scenario", "year", "irm_min", "irm_baseline", "irm_max"])
+
+    all_grid = pd.concat(frames, ignore_index=True)
+    base_lf = float(lf_cfg.get("baseline", np.median(grid)))
+    base_summary = model.run_model(tidy, cfg, lf=base_lf)["summary"]
+    base_grouped = (
+        base_summary.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
+        .median()
+        .rename(columns={"irm_derated": "irm_baseline"})
+    )
+
+    band = (
+        all_grid.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
+        .agg(irm_min="min", irm_max="max")
+    )
+    out = band.merge(base_grouped, on=["region", "scenario", "year"], how="left")
+    return out[["region", "scenario", "year", "irm_min", "irm_baseline", "irm_max"]].sort_values(
+        ["region", "scenario", "year"]
+    ).reset_index(drop=True)
 
 
 def project_dc_cagr(history: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     """Model 1: simple trend — CAGR fitted on historical DC TWh, extrapolated to
     cfg['years']['end']. Return tidy rows with source='model_cagr'.
 
-    TODO: implement; also return the fit residual spread for intervals.
+    Also records residual spread (std of log-ratio / TWh residuals) in
+    `out.attrs["residual_std"]`.
     """
-    raise NotImplementedError("project_dc_cagr: TODO")
+    dc_var = cfg["variables"]["dc_consumption"]
+    unit = cfg["units"]["energy"]
+    end_year = int(cfg["years"]["end"])
+
+    if history is None or history.empty:
+        out = pd.DataFrame(columns=TIDY_COLUMNS)
+        out.attrs["residual_std"] = 0.0
+        return out
+
+    sub = history[history["variable"] == dc_var].copy()
+    if sub.empty:
+        out = pd.DataFrame(columns=TIDY_COLUMNS)
+        out.attrs["residual_std"] = 0.0
+        return out
+
+    rows: list[dict[str, Any]] = []
+    residuals: list[float] = []
+
+    for (region, scenario), g in sub.groupby(["region", "scenario"]):
+        g = g.sort_values("year")
+        years = g["year"].to_numpy(dtype=float)
+        vals = g["value"].to_numpy(dtype=float)
+        valid = (vals > 0) & np.isfinite(vals) & np.isfinite(years)
+        years, vals = years[valid], vals[valid]
+        if len(years) < 2:
+            continue
+
+        y_start, y_end = years[0], years[-1]
+        span = y_end - y_start
+        if span <= 0:
+            continue
+
+        cagr = (vals[-1] / vals[0]) ** (1.0 / span) - 1.0
+        fitted = vals[0] * ((1.0 + cagr) ** (years - y_start))
+        residuals.extend((vals - fitted).tolist())
+
+        target_years = np.arange(int(y_start), end_year + 1, dtype=int)
+        for ty in target_years:
+            proj_val = float(vals[-1] * ((1.0 + cagr) ** (ty - y_end))) if ty > y_end else float(
+                vals[0] * ((1.0 + cagr) ** (ty - y_start))
+            )
+            rows.append({
+                "region": region,
+                "year": int(ty),
+                "scenario": scenario,
+                "source": "model_cagr",
+                "variable": dc_var,
+                "value": proj_val,
+                "unit": unit,
+            })
+
+    out = pd.DataFrame(rows, columns=TIDY_COLUMNS)
+    if not out.empty:
+        out["year"] = out["year"].astype("int64")
+        out["value"] = out["value"].astype(float)
+        out = out.sort_values(["region", "scenario", "year"]).reset_index(drop=True)
+    out.attrs["residual_std"] = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else 0.0
+    return out
 
 
 def project_dc_official(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
@@ -143,18 +253,109 @@ def project_dc_official(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame
     to annual resolution between published years. Return tidy rows with
     source='model_official'.
 
-    TODO: implement (linear or log-linear interpolation — document choice).
+    Choice: log-linear interpolation is used when both bounding points are
+    strictly positive (preserving constant compound growth rates between
+    published scenario milestones), with linear interpolation fallback otherwise.
     """
-    raise NotImplementedError("project_dc_official: TODO")
+    v = cfg["variables"]
+    dc_vars = [v["dc_consumption"], v["dc_capacity"]]
+    start_year = int(cfg["years"]["start"])
+    end_year = int(cfg["years"]["end"])
+
+    if tidy is None or tidy.empty:
+        return pd.DataFrame(columns=TIDY_COLUMNS)
+
+    sub = tidy[tidy["variable"].isin(dc_vars)].copy()
+    if sub.empty:
+        return pd.DataFrame(columns=TIDY_COLUMNS)
+
+    rows: list[dict[str, Any]] = []
+    for (region, scenario, variable, unit), g in sub.groupby(["region", "scenario", "variable", "unit"]):
+        g_yr = g.groupby("year", as_index=False)["value"].median().sort_values("year")
+        pub_years = g_yr["year"].to_numpy(dtype=float)
+        pub_vals = g_yr["value"].to_numpy(dtype=float)
+        if len(pub_years) == 0:
+            continue
+
+        lo_y = max(start_year, int(pub_years.min()))
+        hi_y = min(end_year, int(pub_years.max()))
+        if lo_y > hi_y:
+            continue
+
+        annual_years = np.arange(lo_y, hi_y + 1, dtype=float)
+        if len(pub_years) == 1:
+            interp_vals = np.full_like(annual_years, pub_vals[0], dtype=float)
+        elif np.all(pub_vals > 0):
+            interp_vals = np.exp(np.interp(annual_years, pub_years, np.log(pub_vals)))
+        else:
+            interp_vals = np.interp(annual_years, pub_years, pub_vals)
+
+        for yr, val in zip(annual_years.astype(int), interp_vals.astype(float)):
+            rows.append({
+                "region": region,
+                "year": int(yr),
+                "scenario": scenario,
+                "source": "model_official",
+                "variable": variable,
+                "value": float(val),
+                "unit": unit,
+            })
+
+    out = pd.DataFrame(rows, columns=TIDY_COLUMNS)
+    if not out.empty:
+        out["year"] = out["year"].astype("int64")
+        out["value"] = out["value"].astype(float)
+        out = out.sort_values(["region", "scenario", "variable", "year"]).reset_index(drop=True)
+    return out
 
 
 def scenario_bands(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     """Envelope across cfg['scenarios']['iea'] per region/year (min/max/Base) for
     IRM and DC share.
-
-    TODO: implement.
     """
-    raise NotImplementedError("scenario_bands: TODO")
+    iea_scens = list(cfg.get("scenarios", {}).get("iea") or [])
+    base_scen = str(cfg.get("scenarios", {}).get("default", iea_scens[0] if iea_scens else "Base"))
+    regions = list(cfg.get("regions") or [])
+
+    met = model.run_model(tidy, cfg)["metrics"]
+    if regions:
+        met = met[met["region"].isin(regions)]
+    if iea_scens:
+        met = met[met["scenario"].isin(iea_scens)]
+    if met.empty:
+        return pd.DataFrame(
+            columns=[
+                "region", "year", "metric",
+                "min_value", "max_value", "base_value",
+            ]
+        )
+
+    out_rows: list[dict[str, Any]] = []
+    for metric_col in ("irm_derated", "dc_share"):
+        sub = met[met[metric_col].notna()]
+        if sub.empty:
+            continue
+        env = (
+            sub.groupby(["region", "year"], as_index=False)[metric_col]
+            .agg(min_value="min", max_value="max")
+        )
+        base_df = (
+            sub[sub["scenario"] == base_scen]
+            .groupby(["region", "year"], as_index=False)[metric_col]
+            .median()
+            .rename(columns={metric_col: "base_value"})
+        )
+        merged = env.merge(base_df, on=["region", "year"], how="left")
+        merged["metric"] = metric_col
+        out_rows.append(merged[["region", "year", "metric", "min_value", "max_value", "base_value"]])
+
+    if not out_rows:
+        return pd.DataFrame(
+            columns=["region", "year", "metric", "min_value", "max_value", "base_value"]
+        )
+
+    out = pd.concat(out_rows, ignore_index=True)
+    return out.sort_values(["metric", "region", "year"]).reset_index(drop=True)
 
 
 def interval_coverage(predicted: pd.DataFrame, realised: pd.DataFrame, level: float) -> float:
@@ -163,15 +364,45 @@ def interval_coverage(predicted: pd.DataFrame, realised: pd.DataFrame, level: fl
     Expected input columns: predicted[lower, upper] aligned on (region, year,
     variable) with realised[value]. Nominal vs empirical coverage goes in the
     validation report.
-
-    TODO: implement.
     """
-    raise NotImplementedError("interval_coverage: TODO")
+    if not (0.0 < float(level) < 1.0):
+        raise ValueError(f"Interval level must be in (0, 1), got {level!r}")
+
+    req_pred = {"region", "year", "variable", "lower", "upper"}
+    req_real = {"region", "year", "variable", "value"}
+    missing_pred = req_pred - set(predicted.columns)
+    missing_real = req_real - set(realised.columns)
+    if missing_pred:
+        raise KeyError(f"predicted missing required columns: {sorted(missing_pred)}")
+    if missing_real:
+        raise KeyError(f"realised missing required columns: {sorted(missing_real)}")
+
+    if predicted.empty or realised.empty:
+        return float("nan")
+
+    pred_dedup = predicted[["region", "year", "variable", "lower", "upper"]].drop_duplicates(
+        subset=["region", "year", "variable"]
+    )
+    aligned = realised.merge(pred_dedup, on=["region", "year", "variable"], how="inner")
+    if aligned.empty:
+        return float("nan")
+
+    valid = aligned["value"].notna() & aligned["lower"].notna() & aligned["upper"].notna()
+    if not valid.any():
+        return float("nan")
+
+    inside = (
+        (aligned.loc[valid, "value"] >= aligned.loc[valid, "lower"])
+        & (aligned.loc[valid, "value"] <= aligned.loc[valid, "upper"])
+    )
+    return float(inside.mean())
 
 
 def run_uncertainty(tidy: pd.DataFrame, cfg: dict[str, Any]) -> dict[str, pd.DataFrame]:
-    """Entry point for the `uncertainty` stage (lf_sensitivity / scenario_bands still TODO)."""
+    """Entry point for the `uncertainty` stage."""
     return {
         "erosion_intervals": monte_carlo(tidy, cfg),
         "derating_sensitivity": derating_sensitivity(tidy, cfg),
+        "lf_sensitivity": lf_sensitivity(tidy, cfg),
+        "scenario_bands": scenario_bands(tidy, cfg),
     }

@@ -35,11 +35,12 @@ load_factor:
   #   LF = annual_energy(year, demand_basis) / (8.76 * observed_peak_gw(year))
   # using the first entry of observed_peaks[region] whose year has demand data in
   # that grid case (WEO cases: 2024; AEO cases start in 2025 -> the 2025 entry).
-  # Regions without an observed peak are skipped with a warning (metrics NaN).
+  # Grid cases without a usable observed peak use the assumed LF = baseline, with
+  # lf_method = assumed and one warning (currently Europe); the others lf_method = calibrated.
   # fixed: LF = baseline for every region (used by the unit tests).
   method: calibrated
   baseline: 0.60
-  range: [0.55, 0.65]  # sensitivity band (fixed method)
+  range: [0.55, 0.65]  # band of the assumed LF: Monte Carlo draws LF ~ U(range) for lf_method = assumed
   sensitivity_steps: 11
   observed_peaks:
     US:   # Lower 48 (AEO covers the 50 states; Alaska + Hawaii add ~1-2 GW)
@@ -53,8 +54,12 @@ load_factor:
       - year: 2024
         peak_gw: 1451.0
         source: "NEA (National Energy Administration), 2024 maximum load"
-    # TODO: ENTSO-E Transparency Platform, 2024 max hourly load. ENTSO-E covers its
-    # member TSOs, which is not exactly IEA "Europe": document the perimeter gap.
+    # Left empty on purpose (group decision 2026-12-03). ENTSO-E Statistical Factsheet
+    # 2024 (p. 9): ENTSO-E peak load 452 253 MW, 10.01.2024 18:00-19:00 UTC, sum of
+    # member TSOs. Not usable as is: WEO "Europe" generation (IEA aggregate, incl.
+    # Turkiye, UK, Ukraine) / (8.76 * 452.253 GW) gives LF > 1, so the perimeters do
+    # not match. Europe therefore uses the assumed LF (load_factor.baseline,
+    # lf_method = assumed; Monte Carlo LF ~ U(load_factor.range)).
     Europe: []
 
 dc_load:
@@ -196,7 +201,7 @@ dc_2035_scaling:
 #   m  ~ U(low, high)                       multiplier on variable-renewable ELCC classes
 monte_carlo:
   n_draws: 10000
-  load_factor: {half_width: 0.03}   # LF ~ U(lf_calibrated - 0.03, lf_calibrated + 0.03)
+  load_factor: {half_width: 0.03}   # LF ~ U(lf_calibrated - 0.03, lf_calibrated + 0.03); assumed LF: U(load_factor.range)
   renewable_derating_multiplier: {low: 0.75, high: 1.25}
   quantiles: [0.05, 0.50, 0.95]
 
@@ -230,13 +235,13 @@ eia:
         sheet: cb2026.d021826b
         required: true
       - label: High Economic Growth
-        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
-        dir: high_economic_growth
+        scenario_key: hm2026  # cell D4 of the workbooks in data/raw/eia/high/
+        dir: high
         sheet: null
         required: false
       - label: Low Economic Growth
-        scenario_key: null    # TODO: set from cell D4 of the downloaded workbook
-        dir: low_economic_growth
+        scenario_key: lm2026  # cell D4 of the workbooks in data/raw/eia/low/
+        dir: low
         sheet: null
         required: false
     tables:
@@ -363,16 +368,20 @@ iea:
     Total electricity consumption (TWh): {variable: dc_consumption_total, unit: TWh}
     IT electricity consumption (TWh): {variable: dc_consumption_it_total, unit: TWh}
 
-# IEA World Energy Outlook 2025 Free Dataset (manual download, CC BY-NC-SA 4.0 IGO)
-# into paths.raw_iea_weo. Grid side for Europe, China and the US (2024 base).
-# Long format, one value per row. Every label below is TODO: VERIFY against the
-# downloaded file. A wrong label fails loudly (no rows / total check), it is never
-# silently dropped. The free dataset has 2023, 2024, 2035 (no 2030): 2030 is
-# interpolated linearly from 2024 and 2035 and flagged interpolated=True.
+# IEA World Energy Outlook 2026 Free Dataset, Annex A key regions
+# (WEO2026_AnnexA_Free_Dataset_Regions.csv, manual download, CC BY-NC-SA 4.0 IGO)
+# in paths.raw_iea_weo. Demand side for Europe and China: electricity generation only.
+# The free dataset has no regional electrical capacity (World only; regional capacity
+# is in the paid WEO Extended Dataset), so Europe and China are demand-only
+# (scope = demand_only: no IRM, no erosion). The US grid side comes from AEO only.
+# Long format, one value per row. Labels below checked against the 2026 CSV
+# (2026-12-03). A wrong label fails loudly (no rows), it is never silently dropped.
+# The file has 2010, 2024, 2025 (Historical) and 2035, 2050 (STEPS, CPS); no 2023,
+# no 2030: 2030 is interpolated linearly from 2024 and 2035 (interpolated=True).
 iea_weo:
   file_glob: "*.csv"            # every matching file in the folder is read and concatenated
-  required: false               # until downloaded: warn and skip
-  source_id: IEA_WEO2025
+  required: false               # if no file: warn and skip
+  source_id: IEA_WEO2026
   columns:                      # file column -> role
     scenario: SCENARIO
     category: CATEGORY
@@ -383,15 +392,17 @@ iea_weo:
     year: YEAR
     value: VALUE
   scenarios:                    # file label -> grid_case label
-    Stated Policies Scenario: WEO-2025 STEPS
-    Current Policies Scenario: WEO-2025 CPS
+    Stated Policies Scenario: WEO-2026 STEPS
+    Current Policies Scenario: WEO-2026 CPS
   # Rows under these scenario labels are history and are copied to every scenario.
   history_scenarios: [Historical]
-  regions:                      # file label -> tidy region (Europe = IEA Europe, same perimeter as Energy and AI)
-    United States: US
+  # file label -> tidy region. "Europe" = the IEA Europe aggregate (same perimeter as
+  # the Energy and AI DC data), not "European Union". "United States" is not mapped:
+  # the US grid side is AEO only (full scope).
+  regions:
     Europe: Europe
     China: CN
-  years: [2023, 2024, 2035]
+  years: [2024, 2025, 2035]
   interpolate:
     "2030": [2024, 2035]        # target year: [from, to]
   generation:
@@ -399,6 +410,10 @@ iea_weo:
     raw_unit: TWh
     variable: total_generation_twh
   capacity:
+    # false: if the file has no rows matching `match`, log one INFO line and load
+    # generation only (demand-only scope). Present capacity rows are always checked.
+    # Product labels below are unverified (the free 2026 file has no capacity rows).
+    required: false
     match: {flow: Electrical capacity}
     raw_unit: GW
     total_product: Total
@@ -436,6 +451,8 @@ paths:
   cache: outputs/cache
   log_file: outputs/run.log
   run_metadata: outputs/run_metadata.json
+  lf_sensitivity: outputs/tables/lf_sensitivity.csv
+  scenario_bands: outputs/tables/scenario_bands.csv
 
 # Logged (not asserted) after the model stage: WARNING if a check fails.
 sanity_checks:

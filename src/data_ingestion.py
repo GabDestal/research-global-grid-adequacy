@@ -616,6 +616,8 @@ def parse_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     Capacity products are checked against the WEO Total (within
     total_tolerance_pct); total_capacity_gw is the sum of the mapped products
     (so the model's tech-sum check is exact), including those reported outside Total.
+    If the file has no capacity rows and capacity.required is false, only
+    generation is returned (demand-only scope in the model).
     """
     w = cfg["iea_weo"]
     cols = w["columns"]
@@ -655,7 +657,25 @@ def parse_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
     cspec = w["capacity"]
     cap = _weo_match(d, cspec["match"])
     if cap.empty:
-        raise ValueError(f"WEO: no capacity rows for {cspec['match']}")
+        if cspec.get("required", True):
+            raise ValueError(f"WEO: no capacity rows for {cspec['match']}")
+        log.info("WEO: no %s rows in the file; loading generation only (demand-only scope for %s)",
+                 cspec["match"], sorted(set(d["region"])))
+    else:
+        records += _weo_capacity_records(cap, cspec, key, cfg)
+
+    out = pd.concat(records, ignore_index=True)
+    if out["value"].isna().any():
+        raise ValueError(f"WEO: non-numeric values:\n{out[out['value'].isna()]}")
+    out = out.assign(source=w["source_id"], exploratory=False, interpolated=False)[WEO_COLUMNS]
+    targets = {int(t): tuple(v) for t, v in (w.get("interpolate") or {}).items()}
+    return interpolate_years(out, targets)
+
+
+def _weo_capacity_records(cap: pd.DataFrame, cspec: dict[str, Any], key: list[str],
+                          cfg: dict[str, Any]) -> list[pd.DataFrame]:
+    """WEO capacity rows -> capacity_weo_<tech>_gw and total_capacity_gw frames, after
+    checking the mapped products against the WEO Total (total_tolerance_pct)."""
     _weo_check_unit(cap, cspec["raw_unit"], "capacity")
     total = cap[cap["product"] == cspec["total_product"]]
     if total.empty:
@@ -675,16 +695,8 @@ def parse_weo(raw: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
             "WEO capacity: mapped products do not add up to the Total "
             f"(tol {cspec['total_tolerance_pct']} %); a product is missing from config:\n{cmp[bad]}"
         )
-    records.append(parts.assign(variable="capacity_weo_" + parts["tech"] + "_gw", unit="GW"))
-    records.append(parts.groupby(key, as_index=False)["value"].sum()
-                   .assign(variable="total_capacity_gw", unit="GW"))
-
-    out = pd.concat(records, ignore_index=True)
-    if out["value"].isna().any():
-        raise ValueError(f"WEO: non-numeric values:\n{out[out['value'].isna()]}")
-    out = out.assign(source=w["source_id"], exploratory=False, interpolated=False)[WEO_COLUMNS]
-    targets = {int(t): tuple(v) for t, v in (w.get("interpolate") or {}).items()}
-    return interpolate_years(out, targets)
+    return [parts.assign(variable="capacity_weo_" + parts["tech"] + "_gw", unit="GW"),
+            parts.groupby(key, as_index=False)["value"].sum().assign(variable="total_capacity_gw", unit="GW")]
 
 
 def load_iea_weo(cfg: dict[str, Any]) -> pd.DataFrame | None:
@@ -698,7 +710,7 @@ def load_iea_weo(cfg: dict[str, Any]) -> pd.DataFrame | None:
     if not files:
         if w.get("required", False):
             raise FileNotFoundError(f"No WEO files matching {w['file_glob']!r} in {folder}")
-        log.warning("WEO dataset skipped: no %s in %s (no grid data for Europe / CN / US-2024)",
+        log.warning("WEO dataset skipped: no %s in %s (no generation data for Europe / CN)",
                     w["file_glob"], folder)
         return None
     raw = pd.concat(

@@ -66,13 +66,13 @@ CAP_TOTAL = sum(CAP.values())  # 803
 
 def _weo_raw(scale35=1.5, total_override=None, history_label="Historical"):
     rows = []
-    for sc, years in ((history_label, [2023, 2024]),
+    for sc, years in ((history_label, [2024, 2025]),
                       ("Stated Policies Scenario", [2035, 2050]),
                       ("Current Policies Scenario", [2035])):
         for y in years:
             f = scale35 if y >= 2035 else (1.0 if y == 2024 else 0.9)
             for region in ("Europe", "Japan"):
-                common = dict(PUBLICATION="WEO 2025", SCENARIO=sc, CATEGORY="Energy", REGION=region, YEAR=y)
+                common = dict(PUBLICATION="World Energy Outlook 2026", SCENARIO=sc, CATEGORY="Energy", REGION=region, YEAR=y)
                 rows.append({**common, "PRODUCT": "Total", "FLOW": "Electricity generation", "UNIT": "TWh",
                              "VALUE": 4000.0 * f})
                 for p, v in CAP.items():
@@ -97,21 +97,21 @@ def test_parse_weo_variables_scenarios_years(cfg):
     df = parse_weo(_weo_raw(), cfg)
     assert list(df.columns) == WEO_COLUMNS
     assert set(df["region"]) == {"Europe"}                       # Japan not configured
-    assert set(df["scenario"]) == {"WEO-2025 STEPS", "WEO-2025 CPS"}
-    assert set(df["year"]) == {2023, 2024, 2030, 2035}           # 2050 not configured
-    assert set(df["source"]) == {"IEA_WEO2025"}
+    assert set(df["scenario"]) == {"WEO-2026 STEPS", "WEO-2026 CPS"}
+    assert set(df["year"]) == {2024, 2025, 2030, 2035}           # 2050 not configured
+    assert set(df["source"]) == {"IEA_WEO2026"}
     assert not df.duplicated(["region", "year", "scenario", "source", "variable"]).any()
     # history copied to both scenarios
-    assert _val(df, "WEO-2025 CPS", "total_generation_twh", 2024)["value"] == 4000.0
+    assert _val(df, "WEO-2026 CPS", "total_generation_twh", 2024)["value"] == 4000.0
     # capacity: total = mapped products incl. battery (outside the WEO Total)
-    assert _val(df, "WEO-2025 STEPS", "total_capacity_gw", 2024)["value"] == pytest.approx(CAP_TOTAL + 20)
-    assert _val(df, "WEO-2025 STEPS", "capacity_weo_solar_gw", 2035)["value"] == pytest.approx(300.0)
+    assert _val(df, "WEO-2026 STEPS", "total_capacity_gw", 2024)["value"] == pytest.approx(CAP_TOTAL + 20)
+    assert _val(df, "WEO-2026 STEPS", "capacity_weo_solar_gw", 2035)["value"] == pytest.approx(300.0)
     assert "capacity_weo_renewables_gw" not in set(df["variable"])
 
 
 def test_parse_weo_interpolates_2030(cfg):
     df = parse_weo(_weo_raw(scale35=1.55), cfg)
-    r = _val(df, "WEO-2025 STEPS", "total_generation_twh", 2030)
+    r = _val(df, "WEO-2026 STEPS", "total_generation_twh", 2030)
     assert r["value"] == pytest.approx(4000 + (6200 - 4000) * 6 / 11)
     assert r["interpolated"]
     assert df[df["year"] == 2030]["interpolated"].all()
