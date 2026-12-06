@@ -136,49 +136,45 @@ def derating_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFram
 
 
 def lf_sensitivity(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Deterministic LF sweep -> IRM band.
+    """Deterministic LF sweep -> IRM band, centred on each row's own LF.
 
-    Evaluate model.run_model on an evenly spaced grid of
-    cfg['load_factor']['sensitivity_steps'] values over cfg['load_factor']['range']
-    (0.55-0.65). Return per (region, scenario, year): irm_min, irm_baseline, irm_max.
-
-    Note: higher LF -> lower peak -> higher IRM, so the band edges come from the
-    range endpoints; still compute the full grid for plotting.
+    The model is run once with the configured LF method. Each row is then swept
+    over cfg['load_factor']['sensitivity_steps'] evenly spaced LF values:
+      - lf_method = calibrated: LF_row +/- monte_carlo.load_factor.half_width
+        (the same band the Monte Carlo draws from);
+      - lf_method = assumed (no observed peak, e.g. Europe): cfg['load_factor']['range'].
+    Peak = D / (8.76 * LF) and IRM = (F - P) / P * 100 are recomputed for each value,
+    so the band always contains the baseline IRM. Rows without firm capacity
+    (demand_only scope) stay NaN. Returns per (region, scenario, year), median
+    across grid cases: irm_min, irm_baseline, irm_max.
     """
+    cols = ["region", "scenario", "year", "irm_min", "irm_baseline", "irm_max"]
     lf_cfg = cfg["load_factor"]
-    lo, hi = (float(x) for x in lf_cfg["range"])
     steps = int(lf_cfg["sensitivity_steps"])
-    grid = np.linspace(lo, hi, steps)
+    hw = float(cfg["monte_carlo"]["load_factor"]["half_width"])
+    r_lo, r_hi = (float(x) for x in lf_cfg["range"])
 
-    frames = []
-    for val in grid:
-        summary = model.run_model(tidy, cfg, lf=float(val))["summary"]
-        grouped = (
-            summary.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
-            .median()
-        )
-        frames.append(grouped.assign(lf_value=float(val)))
+    met = model.run_model(tidy, cfg)["metrics"]
+    if met.empty:
+        return pd.DataFrame(columns=cols)
+    lf0 = met["load_factor"].to_numpy(float)
+    assumed = (met["lf_method"] == "assumed").to_numpy()
+    t = np.linspace(0.0, 1.0, steps)[None, :]
+    lf_grid = np.where(assumed[:, None], r_lo + t * (r_hi - r_lo), (lf0 - hw)[:, None] + t * (2.0 * hw))
 
-    if not frames:
-        return pd.DataFrame(columns=["region", "scenario", "year", "irm_min", "irm_baseline", "irm_max"])
+    demand = met["demand_twh"].to_numpy(float)[:, None]
+    firm = met["firm_capacity_gw"].to_numpy(float)[:, None]
+    peak = demand / (8.76 * lf_grid)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        irm = (firm - peak) / peak * 100.0
 
-    all_grid = pd.concat(frames, ignore_index=True)
-    base_lf = float(lf_cfg.get("baseline", np.median(grid)))
-    base_summary = model.run_model(tidy, cfg, lf=base_lf)["summary"]
-    base_grouped = (
-        base_summary.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
-        .median()
-        .rename(columns={"irm_derated": "irm_baseline"})
-    )
-
-    band = (
-        all_grid.groupby(["region", "scenario", "year"], as_index=False)["irm_derated"]
-        .agg(irm_min="min", irm_max="max")
-    )
-    out = band.merge(base_grouped, on=["region", "scenario", "year"], how="left")
-    return out[["region", "scenario", "year", "irm_min", "irm_baseline", "irm_max"]].sort_values(
-        ["region", "scenario", "year"]
-    ).reset_index(drop=True)
+    sweep = met[["region", "scenario", "year"]].copy()
+    grid_irm = pd.DataFrame(np.where(np.isfinite(irm), irm, np.nan))
+    sweep["irm_min"] = grid_irm.min(axis=1).to_numpy()  # NaN rows (demand_only) stay NaN
+    sweep["irm_max"] = grid_irm.max(axis=1).to_numpy()
+    sweep["irm_baseline"] = met["irm_derated"].to_numpy(float)
+    out = sweep.groupby(["region", "scenario", "year"], as_index=False)[["irm_min", "irm_baseline", "irm_max"]].median()
+    return out[cols].sort_values(["region", "scenario", "year"]).reset_index(drop=True)
 
 
 def project_dc_cagr(history: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:

@@ -5,7 +5,7 @@
 Research & Emerging Topics in Data Science Project. Role: Climate Data Scientist.
 Deliverable: an automated, reproducible and modular pipeline.
 
-> Status: `ingest`, `process` and `model` are implemented and tested; `uncertainty` runs the Monte Carlo and the derating sensitivity. `validate` (AEO backtest) and `plot` are still stubs and are skipped with a warning.
+> Status: all six stages run with `python main.py --stage all`. `validate` backtests the AEO Reference case (2018–2022 editions) against MER actuals and writes `backtest_errors.csv` and `backtest_coverage.csv` (leave-one-edition-out coverage); `plot` writes `irm_bands`, `dc_share`, `margin_erosion` and `backtest` to `outputs/figures/`.
 >
 ## Research question
 
@@ -105,7 +105,9 @@ tests/               unit tests and dummy fixtures
   - `demand_only` rows: dc_peak_pct_peak (DC peak / P × 100, LF and DC-peak draws) and dc_share (no sampled input, so p5 = p50 = p95)
 - `outputs/tables/derating_sensitivity.csv`: irm_summary rerun one assumption at a time (`case`): wind/solar ELCC × 0.75 and × 1.25, conventional hydro ELCC 0.35 and 0.85 (affects `full` rows only)
 - `outputs/tables/model_metrics.csv`: the same panel with every intermediate column (P, F, DC peak band, LF, `scope`, ...)
-- `outputs/figures/`: IRM bands, DC share, margin erosion, backtest *(TODO)*
+- `outputs/figures/`: IRM bands, DC share, margin erosion, backtest (.png and .svg)
+- `outputs/tables/backtest_errors.csv`, `backtest_coverage.csv`: AEO Reference forecast error by edition and lead time; hold-out interval coverage
+- `outputs/tables/lf_sensitivity.csv`: deterministic LF sweep, calibrated LF ± `monte_carlo.load_factor.half_width` (assumed-LF regions: `load_factor.range`)
 - `outputs/run.log`: run log
 - `outputs/run_metadata.json`: config snapshot, git hash, timestamp, data retrieval dates
 

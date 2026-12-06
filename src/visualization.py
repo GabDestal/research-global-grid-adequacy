@@ -281,11 +281,15 @@ def plot_margin_erosion(erosion: pd.DataFrame, cfg: dict[str, Any]) -> None:
             agg_spec[col] = (col, "median")
 
     summary = df.groupby(group_cols, as_index=False).agg(**agg_spec)
-    labels = summary[group_cols].astype(str).agg(" | ".join, axis=1).tolist()
+    short = {"Counterfactual Baseline (formerly Reference)": "AEO baseline",
+             "High Economic Growth": "AEO high growth", "Low Economic Growth": "AEO low growth"}
+    label_cols = [c for c in group_cols if c != "region" or summary["region"].nunique() > 1]
+    labels = (summary[label_cols].astype(str).apply(lambda col: col.map(lambda v: short.get(v, v)))
+              .agg("\n".join, axis=1).tolist())
     x = np.arange(len(labels))
     width = 0.36
 
-    fig, ax = plt.subplots(figsize=(max(7.0, 1.4 * len(labels) + 2.5), 4.8))
+    fig, ax = plt.subplots(figsize=(max(7.0, 0.85 * len(labels) + 2.0), 4.2))
 
     ero_col = (
         "p50"
@@ -353,9 +357,14 @@ def plot_margin_erosion(erosion: pd.DataFrame, cfg: dict[str, Any]) -> None:
                 )
 
     ax.axhline(0.0, color="#666666", linestyle="--", linewidth=0.9)
+    if not has_deltas:
+        ax.axhline(100.0, color="#d62728", linestyle="--", linewidth=1.0, label="Buffer fully used (100%)")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=20, ha="right", fontsize=8)
-    ax.set_title("Margin Erosion & Capacity vs. DC Growth")
+    ax.set_xticklabels(labels, rotation=0, ha="center", fontsize=8)
+    year_txt = f" ({int(df['year'].max())})" if "year" in df.columns and df["year"].notna().any() else ""
+    region_txt = f"{summary['region'].iloc[0]} " if "region" in summary.columns and summary["region"].nunique() == 1 else ""
+    ax.set_title(f"{region_txt}Margin Erosion{year_txt}: DC peak growth as % of the firm buffer"
+                 if not has_deltas else "Margin Erosion & Capacity vs. DC Growth")
     ax.grid(True, axis="y", alpha=0.25)
     ax.legend(loc="best", fontsize=8)
     fig.tight_layout()
