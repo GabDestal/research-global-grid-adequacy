@@ -81,7 +81,17 @@ def stage_uncertainty(ctx):
 
 
 def stage_validate(ctx):
-    ctx["validation"] = validation.run_validation(_tidy(ctx), ctx["cfg"])
+    cfg = ctx["cfg"]
+    res = validation.run_validation(_tidy(ctx), cfg)
+    out_dir = resolve_path(cfg["paths"]["tables"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("errors", "coverage"):
+        df = res.get(name)
+        if df is not None:
+            path = out_dir / f"backtest_{name}.csv"
+            df.to_csv(path, index=False)
+            ctx["log"].info("validate: %s (%d rows) -> %s", name, len(df), path)
+    ctx["validation"] = res
 
 
 def stage_plot(ctx):

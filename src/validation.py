@@ -58,6 +58,12 @@ def _load_retrospective(cfg: dict[str, Any]) -> pd.DataFrame | None:
         return None
 
     raw = pd.read_csv(path, low_memory=False)
+    # EIA ships the retrospective file WIDE (one column per series code). Melt it
+    # to long (series_id, value) so the loader below handles both layouts.
+    wide_series = [c for c in raw.columns if c in _RETRO_SERIES_MAP]
+    if wide_series and not {"series_id", "msn", "value"} & {c.lower() for c in raw.columns}:
+        id_cols = [c for c in raw.columns if c.lower() in ("edition", "case_name", "product", "year")]
+        raw = raw.melt(id_vars=id_cols, value_vars=wide_series, var_name="series_id", value_name="value")
     cols = {c.lower().strip(): c for c in raw.columns}
 
     # Locate series identifier column (EIA retrospective files typically use 'msn' or 'series_id')
@@ -215,6 +221,12 @@ def _vintage_projections(tidy: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFram
         aeo["vintage"] = aeo["vintage"].astype("int64")
         if target_years:
             aeo = aeo[aeo["vintage"].isin(target_years)]
+        # Backtest the Reference case only: the side cases (macro, price, oil-and-gas)
+        # are alternative scenarios, not forecasts, and pooling them biases error stats.
+        case = str(cfg.get("eia", {}).get("backtest_case", "REFERENCE")).upper()
+        is_ref = aeo["scenario"].str.upper().eq(case)
+        if is_ref.any():
+            aeo = aeo[is_ref]
         # Keep projection years (year >= vintage)
         aeo = aeo[aeo["year"] >= aeo["vintage"]]
         if not aeo.empty:
@@ -320,8 +332,15 @@ def _interval_hit_rate(pred: pd.DataFrame, realised: pd.DataFrame) -> float:
 
 
 def backtest_coverage(tidy: pd.DataFrame, realised: pd.DataFrame, cfg: dict[str, Any]) -> pd.DataFrame:
-    """Nominal vs empirical coverage for each central interval implied by
-    `cfg['monte_carlo']['quantiles']`.
+    """Hold-out coverage of error-based intervals, leave-one-vintage-out.
+
+    For each vintage v and each central level implied by cfg['monte_carlo']['quantiles']:
+    the interval for v's projection at lead time h is
+    [proj + q_lo(errors at h, other vintages), proj + q_hi(errors at h, other vintages)].
+    Empirical coverage = share of v's realised values inside it. Using only the
+    OTHER vintages keeps the check out-of-sample (in-sample quantiles would cover
+    their own errors by construction). Lead times with fewer than 2 errors from
+    other vintages are skipped. Also returns a pooled row (vintage = 0).
     """
     cols = ["vintage", "variable", "nominal_coverage", "empirical_coverage", "n_obs"]
     proj = _vintage_projections(tidy, cfg)
@@ -345,27 +364,26 @@ def backtest_coverage(tidy: pd.DataFrame, realised: pd.DataFrame, cfg: dict[str,
         return pd.DataFrame(columns=cols)
 
     rows: list[dict[str, Any]] = []
-    for vintage, v_df in merged.groupby("vintage"):
-        for variable, var_df in v_df.groupby("variable"):
-            err_by_lt = var_df.groupby("lead_time")["error"]
-            for nominal, q_lo, q_hi in levels:
-                lo_map = err_by_lt.quantile(q_lo)
-                hi_map = err_by_lt.quantile(q_hi)
-
-                pred_band = var_df[["region", "year", "variable", "lead_time", "value"]].copy()
-                pred_band["lower"] = pred_band["value"] + pred_band["lead_time"].map(lo_map)
-                pred_band["upper"] = pred_band["value"] + pred_band["lead_time"].map(hi_map)
-
-                real_sub = realised[
-                    (realised["variable"] == variable) & (realised["year"].isin(pred_band["year"]))
-                ]
-                rows.append({
-                    "vintage": int(vintage),
-                    "variable": variable,
-                    "nominal_coverage": float(nominal),
-                    "empirical_coverage": _interval_hit_rate(pred_band, real_sub),
-                    "n_obs": int(len(real_sub)),
-                })
+    for variable, var_df in merged.groupby("variable"):
+        for nominal, q_lo, q_hi in levels:
+            hits_all: list[bool] = []
+            for vintage, v_df in var_df.groupby("vintage"):
+                others = var_df[var_df["vintage"] != vintage]
+                by_lt = others.groupby("lead_time")["error"]
+                n_by_lt = by_lt.size()
+                ok_lt = n_by_lt[n_by_lt >= 2].index
+                test = v_df[v_df["lead_time"].isin(ok_lt)]
+                if test.empty:
+                    continue
+                lo = test["value"] + test["lead_time"].map(by_lt.quantile(q_lo))
+                hi = test["value"] + test["lead_time"].map(by_lt.quantile(q_hi))
+                hits = ((test["realised_value"] >= lo) & (test["realised_value"] <= hi)).tolist()
+                hits_all.extend(hits)
+                rows.append({"vintage": int(vintage), "variable": variable, "nominal_coverage": float(nominal),
+                             "empirical_coverage": float(np.mean(hits)), "n_obs": len(hits)})
+            if hits_all:
+                rows.append({"vintage": 0, "variable": variable, "nominal_coverage": float(nominal),
+                             "empirical_coverage": float(np.mean(hits_all)), "n_obs": len(hits_all)})
 
     return pd.DataFrame(rows, columns=cols).sort_values(["vintage", "variable", "nominal_coverage"]).reset_index(drop=True)
 
